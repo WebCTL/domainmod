@@ -879,6 +879,72 @@ class TwoFactor
     }
 
     /*
+     * An admin ends a user's sign-in locks (Edit User's Unlock): MFA's code-step lock (failures and lock time cleared, in
+     * one transaction that locks both users' rows through lockAdmin(), with a sign_in_unlocked event in the Change
+     * History), then, after that commits, the name's password lock (SignInLimit::endNameLock(), its own statement, so a
+     * missing or busy limits table never undoes the MFA unlock). It works for an account without MFA. Never the admin's
+     * own account (its lock ends on its own), and only the primary administrator (username admin) can unlock that
+     * account. Returns array('user' => the user's row, 'mfa' => whether an MFA lock was ended, 'name' => whether the
+     * password lock could be checked and ended), or 'refused', 'own', or 'primary'.
+     */
+    public function adminUnlock($admin_id, $password_hash, $stamp, $user_id, ?array $session = null)
+    {
+        if ((int) $admin_id === (int) $user_id) return 'own';
+
+        $this->pdo->beginTransaction();
+
+        try {
+
+            $history_op = (new ChangeHistory($this->pdo))->start(ChangeHistory::SOURCE_ADMIN, (int) $admin_id);
+            $rows = $this->lockAdmin($admin_id, $password_hash, $stamp, $user_id, $session);
+            $user = $rows ? ($rows[(int) $user_id] ?? null) : null;
+
+            if (!$rows || !$user) {
+                $result = 'refused';
+            } elseif ((string) $user['username'] === 'admin' && (string) $rows[(int) $admin_id]['username'] !== 'admin') {
+                $result = 'primary';
+            } else {
+                $stmt = $this->pdo->prepare("
+                    SELECT two_factor_locked_until
+                    FROM users
+                    WHERE id = :user_id");
+                $stmt->bindValue('user_id', (int) $user_id, \PDO::PARAM_INT);
+                $stmt->execute();
+                $mfa_locked = (int) $stmt->fetchColumn() > time();
+                $stmt->closeCursor();
+
+                $stmt = $this->pdo->prepare("
+                    UPDATE users
+                    SET two_factor_failures = '0',
+                        two_factor_locked_until = '0'
+                    WHERE id = :user_id");
+                $stmt->bindValue('user_id', (int) $user_id, \PDO::PARAM_INT);
+                $stmt->execute();
+                $history_op->event('user', (int) $user_id, 'sign_in_unlocked', 'unlocked');
+                $result = array('user' => $user, 'mfa' => $mfa_locked);
+            }
+
+            if (is_array($result)) {
+                $history_op->finish();
+                $this->pdo->commit();
+            } else {
+                $this->pdo->rollBack();
+            }
+
+        } catch (\Throwable $e) {
+
+            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
+            throw $e;
+
+        }
+
+        // The password lock, keyed from the stored username, once the MFA unlock has committed
+        if (is_array($result)) $result['name'] = SignInLimit::endNameLock($this->pdo, (string) $result['user']['username']);
+
+        return $result;
+    }
+
+    /*
      * Turns "Require MFA for All Users" on or off, in a transaction that locks the settings row and the
      * admin's row and checks the admin again. It can only be turned on by an admin who has two-factor sign-in on
      * themselves. Turning it on also changes the stamp of every user who doesn't have it on, so their sessions end and
@@ -966,11 +1032,13 @@ class TwoFactor
      * it wasn't them. $user is a row with first_name, last_name, username, and email_address. A failed email is logged
      * and never stops the page, since the change itself is already saved.
      */
-    public function sendNotice($event, $user)
+    public function sendNotice($event, $user, $until = '')
     {
         if (defined('DEMO_INSTALLATION') && DEMO_INSTALLATION == true) return;
 
         $two_factor_event = $event;
+        // For 'sign_in_locked' (a password sign-in lock, see SignInLimit), when the lock ends, as the user reads it
+        $sign_in_locked_until = (string) $until;
         $first_name = $user['first_name'];
         $last_name = $user['last_name'];
         $username = $user['username'];
@@ -1167,8 +1235,22 @@ class TwoFactor
         }
     }
 
-    // The remembered-device cookie: always Secure (it's only used over HTTPS), with the install's own path
-    public static function deviceCookieName()
+    /*
+     * A user's remembered-device cookie: one per user, so users who share a browser don't replace each other's, always
+     * Secure (it's only used over HTTPS), with the install's own path. The name is a hash of the path and the user ID,
+     * so it shows no username or plain user ID, and two installs on one host never share a name for the same user ID.
+     * $path is the install's cookie path (deviceCookiePath() when null).
+     */
+    public static function deviceCookieName($user_id, $path = null)
+    {
+        return '__Secure-domainmod-device-' . substr(hash('sha256', 'domainmod-device|' . ($path ?? self::deviceCookiePath()) . '|' . (int) $user_id), 0, 16);
+    }
+
+    /*
+     * The one cookie name that 4.27.0 and 5.0.0 used for every user. Nothing writes it any more: the sign-in only moves
+     * a valid token from it to the user's own cookie, and Forget All Devices clears it when the token was the user's.
+     */
+    public static function oldDeviceCookieName()
     {
         return '__Secure-domainmod-device';
     }
@@ -1264,15 +1346,15 @@ class TwoFactor
     /*
      * The user's current stamp if $token is one of their remembered devices: not expired, remembered under their
      * current stamp, for an active account that still has the password just checked and two-factor sign-in on.
-     * Otherwise false.
+     * Otherwise false. On a match, $expires gets the device's expiry time.
      */
-    public function findDevice($user_id, $password_hash, $token, $now)
+    public function findDevice($user_id, $password_hash, $token, $now, &$expires = null)
     {
         $token_hash = $this->deviceTokenHash($token);
         if ($token_hash === false) return false;
 
         $stmt = $this->pdo->prepare("
-            SELECT u.two_factor_stamp
+            SELECT u.two_factor_stamp AS stamp, d.expires
             FROM user_remembered_devices AS d, users AS u
             WHERE d.token_hash = :token_hash
               AND d.user_id = :user_id
@@ -1287,10 +1369,87 @@ class TwoFactor
         $stmt->bindValue('password_hash', (string) $password_hash, \PDO::PARAM_STR);
         $stmt->bindValue('now', (int) $now, \PDO::PARAM_INT);
         $stmt->execute();
-        $stamp = $stmt->fetchColumn();
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
         $stmt->closeCursor();
 
-        return is_string($stamp) && $stamp !== '' ? $stamp : false;
+        if (!is_array($row) || !is_string($row['stamp'] ?? null) || $row['stamp'] === '') return false;
+        $expires = (int) $row['expires'];
+        return $row['stamp'];
+    }
+
+    /*
+     * The sign-in's remembered-device check, after a right password, given the user's state and the request's cookies.
+     * Other users' cookies are never read or touched. When the user has their own cookie, only it is checked, and on a
+     * miss (or a secret that can't be decrypted, which needs a recovery code) only it is deleted. A user with no cookie
+     * of their own falls back to the old shared cookie (see oldDeviceCookieName()): a token that's theirs moves to their
+     * own cookie, with the device's expiry, and the old cookie goes. One that isn't theirs, or whose lookup fails, stays,
+     * since it may be another user's. Returns the stamp (false when the code step is still needed), and the cookies to
+     * set (name => array(token, expires)) and to delete.
+     */
+    public function signInDevice($state, $user_id, $password_hash, array $cookies, $now)
+    {
+        $result = array('stamp' => false, 'set' => array(), 'delete' => array());
+        if (!$this->isOn($state) || !self::canRememberDevices($state['full_url'])) return $result;
+
+        $own_cookie = self::deviceCookieName($user_id);
+        $old_cookie = self::oldDeviceCookieName();
+        if (!isset($cookies[$own_cookie]) && !isset($cookies[$old_cookie])) return $result;
+        $readable = $this->decodeSecret($state['secret'], $user_id) !== false;
+
+        if (isset($cookies[$own_cookie])) {
+
+            if ($readable) $result['stamp'] = $this->findDevice($user_id, $password_hash, $cookies[$own_cookie], $now);
+            if ($result['stamp'] === false) $result['delete'][] = $own_cookie;
+
+        } elseif (isset($cookies[$old_cookie]) && $readable) {
+
+            $expires = 0;
+            try {
+                $result['stamp'] = $this->findDevice($user_id, $password_hash, $cookies[$old_cookie], $now, $expires);
+            } catch (\Throwable $e) {
+                $result['stamp'] = false;
+            }
+            if ($result['stamp'] !== false) {
+                $result['set'][$own_cookie] = array($cookies[$old_cookie], $expires);
+                $result['delete'][] = $old_cookie;
+            }
+
+        }
+
+        return $result;
+    }
+
+    /*
+     * The sign-in's second look at the remembered device that let it skip the code (index.php), inside its transaction
+     * once the user's row is locked: the device signInDevice() used (the user's own cookie when there is one, otherwise
+     * the old shared one) is read again with a locking read, so a Forget All Devices that finished after the first look
+     * is seen, and the code is asked for after all. Forget All Devices locks the user's row before its delete (see
+     * forgetDevices()), so one still running finishes first. Returns whether the device is still remembered for the user
+     * under $stamp and not expired.
+     */
+    public function deviceHolds($user_id, array $cookies, $stamp, $now)
+    {
+        $token = $cookies[self::deviceCookieName($user_id)] ?? ($cookies[self::oldDeviceCookieName()] ?? null);
+        $token_hash = $this->deviceTokenHash($token);
+        if ($token_hash === false || !is_string($stamp) || $stamp === '') return false;
+
+        $stmt = $this->pdo->prepare("
+            SELECT COUNT(*)
+            FROM user_remembered_devices
+            WHERE token_hash = :token_hash
+              AND user_id = :user_id
+              AND stamp = :stamp
+              AND expires > :now
+            LOCK IN SHARE MODE");
+        $stmt->bindValue('token_hash', $token_hash, \PDO::PARAM_STR);
+        $stmt->bindValue('user_id', (int) $user_id, \PDO::PARAM_INT);
+        $stmt->bindValue('stamp', $stamp, \PDO::PARAM_STR);
+        $stmt->bindValue('now', (int) $now, \PDO::PARAM_INT);
+        $stmt->execute();
+        $count = (int) $stmt->fetchColumn();
+        $stmt->closeCursor();
+
+        return $count > 0;
     }
 
     // How many remembered devices the user's sign-in would still accept
@@ -1329,6 +1488,18 @@ class TwoFactor
                 return false;
             }
 
+            // The user's row is locked first, as a sign-in locks it before it looks at the device again (see
+            // deviceHolds()), so the two wait for each other in the same order: a sign-in that's already holding it
+            // finishes first, and one that comes after sees the devices gone and asks for the code
+            $stmt = $this->pdo->prepare("
+                SELECT id
+                FROM users
+                WHERE id = :user_id
+                FOR UPDATE");
+            $stmt->bindValue('user_id', (int) $user_id, \PDO::PARAM_INT);
+            $stmt->execute();
+            $stmt->closeCursor();
+
             $history_op = (new ChangeHistory($this->pdo))->start(ChangeHistory::SOURCE_ACCOUNT, (int) $user_id);
             $stmt = $this->pdo->prepare("
                 DELETE d
@@ -1354,6 +1525,32 @@ class TwoFactor
             throw $e;
 
         }
+    }
+
+    /*
+     * Forget All Devices with the cookies it clears: the user's own, and the old shared one (see oldDeviceCookieName())
+     * only when its token was one of the user's devices before the delete. One that wasn't, or whose lookup fails, may
+     * be another user's, so it stays. Returns false when forgetDevices() refuses (and every cookie stays), otherwise
+     * array('removed' => how many it removed, 'delete' => the cookies to delete).
+     */
+    public function forgetDevicesWithCookies($user_id, $password_hash, $stamp, ?array $session, array $cookies, $now)
+    {
+        $old_cookie = self::oldDeviceCookieName();
+        $old_is_theirs = false;
+        if (isset($cookies[$old_cookie])) {
+            try {
+                $old_is_theirs = $this->findDevice($user_id, $password_hash, $cookies[$old_cookie], $now) !== false;
+            } catch (\Throwable $e) {
+                $old_is_theirs = false;
+            }
+        }
+
+        $removed = $this->forgetDevices($user_id, $password_hash, $stamp, $session);
+        if ($removed === false) return false;
+
+        $delete = array(self::deviceCookieName($user_id));
+        if ($old_is_theirs) $delete[] = $old_cookie;
+        return array('removed' => $removed, 'delete' => $delete);
     }
 
     /*

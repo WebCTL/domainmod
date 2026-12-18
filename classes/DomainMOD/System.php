@@ -681,11 +681,60 @@ class System
             header('Location: ' . WEB_ROOT . '/checks.php');
             exit;
         } elseif ($result === 'invalid') {
+            // Recorded in the Sign-in Log once, with the reason (see SignInLog::sessionEnded())
+            SignInLog::sessionEnded($this->deeb->cnxx);
             $_SESSION['s_message_danger'] = $_SESSION['s_message_danger'] ?? '';
             $_SESSION['s_message_danger'] .= _('You must be logged in to access this area.') . '<BR>';
             header('Location: ' . WEB_ROOT . '/logout.php');
             exit;
         }
+    }
+
+    // Whether PHP's output compression is off, so a Content-Length is the length actually sent ($value is the setting,
+    // for the tests)
+    public static function compressionOff($value = null)
+    {
+        $value = $value ?? ini_get('zlib.output_compression');
+        return in_array(strtolower(trim((string) $value)), array('', '0', 'off', 'false', 'no'), true);
+    }
+
+    /*
+     * Sends the page built so far and ends the response, so work after it (such as a failed sign-in's counting and
+     * Sign-in Log row) shows nothing in the response time, then returns so the caller can do that work. The session is
+     * closed first. Every output buffer's contents are collected (innermost first) and sent once, with a Content-Length
+     * of what's actually sent, so the caller turns off zlib.output_compression before any output. If a buffer can't be
+     * removed (its contents stay in it), or compression is still on (a server setting ini_set() can't change), no
+     * Content-Length is sent. If headers were already sent, it sends what it can, and the caller's work still runs
+     * afterward.
+     */
+    public static function finishResponse()
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        ignore_user_abort(true);
+
+        // (ob_get_clean() gives a buffer it can't remove its contents anyway, so the removal is checked on its own)
+        $parts = array();
+        while (ob_get_level() > 0) {
+            $part = ob_get_contents();
+            if ($part === false || !@ob_end_clean()) break;
+            $parts[] = $part;
+        }
+        $body = implode('', array_reverse($parts));
+
+        if (!headers_sent()) {
+            header('Connection: close');
+            if (ob_get_level() === 0 && self::compressionOff()) header('Content-Length: ' . strlen($body));
+        }
+        echo $body;
+        // A buffer that can't be removed is flushed instead, which ends the loop
+        while (ob_get_level() > 0) {
+            if (!@ob_end_flush()) {
+                @ob_flush();
+                break;
+            }
+        }
+        flush();
+        if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
     }
 
     /*
@@ -698,6 +747,10 @@ class System
         $this->auth_flags = array('admin' => 0, 'read_only' => 1);
         $this->auth_checked = true;
         if (($_SESSION['s_is_logged_in'] ?? 0) != 1) return 'signed_out';
+
+        // The restore generation as this request first finds it, before the SSO check below can repair the file, for the
+        // Sign-in Log's row if the session has ended (taken once per request, see SignInLog::requestGeneration())
+        SignInLog::requestGeneration();
 
         $pdo = $this->deeb->cnxx;
         // The colour mode comes along too, so a change saved in another browser shows on this one's next page, and
@@ -1151,10 +1204,17 @@ class System
         }
     }
 
+    /*
+     * A file from a fixed host (the version check, the install and upgrade notices, and ipify), or false or '' when it
+     * can't be had. With private hosts allowed and no $blocked_ranges, one transport is chosen as before (PHP streams when
+     * allow_url_fopen and OpenSSL are available, otherwise cURL, with no second try through the other). Otherwise only
+     * cURL is used, since a stream can't be pinned (see OutboundGuard), and a server without cURL gets no file. Neither
+     * follows a redirect, and only a 200 answer counts.
+     */
     public function getFileContents($file_title, $log_severity, $filename)
     {
 
-        if (ini_get('allow_url_fopen') && extension_loaded('openssl')) {
+        if (!OutboundGuard::guardsFixed() && ini_get('allow_url_fopen') && extension_loaded('openssl')) {
 
             $file_contents = $this->getFileContFopen($filename);
 
@@ -1177,17 +1237,33 @@ class System
 
     public function getFileContFopen($filename)
     {
-        // PHP reads HTTP options from the 'http' key for https:// URLs too. The timeout is per read, not a total limit.
+        // PHP reads HTTP options from the 'http' key for https:// URLs too. The timeout is per read, not a total limit. A
+        // redirect isn't followed, so a fixed host can't bounce the request elsewhere.
         $context = stream_context_create(array(
-            'http' => array('header' => "Connection: close\r\n", 'timeout' => 15),
+            'http' => array('header' => "Connection: close\r\n", 'timeout' => 15, 'follow_location' => 0),
             'ssl' => HttpClient::streamSslOptions()));
-        return file_get_contents($filename, false, $context);
+        $stream = fopen($filename, 'r', false, $context);
+        if ($stream === false) return false;
+        $contents = stream_get_contents($stream);
+        $meta = stream_get_meta_data($stream);
+        fclose($stream);
+        if ($contents === false) return false;
+
+        // Only a 200 answer counts (a redirect's body, or an error page's, isn't the file). The stream's own headers are
+        // read, which every supported PHP has.
+        $headers = $meta['wrapper_data'] ?? array();
+        $status_line = is_array($headers) ? (string) ($headers[0] ?? '') : '';
+        return preg_match('#^HTTP/\S+\s+200\b#', $status_line) ? $contents : false;
     }
 
     public function getFileContCurl($filename)
     {
         $handle = HttpClient::init($filename, 10, 15);
-        return HttpClient::exec($handle, 'Remote file');
+        $contents = HttpClient::exec($handle, 'Remote file');
+        if ($contents === false) return false;
+
+        // Only a 200 answer counts (with redirects off, cURL hands back a redirect's body as if it were the file)
+        return (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE) === 200 ? $contents : false;
     }
 
     public function getIpRemotely()

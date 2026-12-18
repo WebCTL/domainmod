@@ -37,15 +37,16 @@ require_once DIR_INC . '/debug.inc.php';
 $system->authCheck();
 $system->checkAdminUser($_SESSION['s_is_admin'] ?? 0);
 $csrf = new DomainMOD\Csrf();
-$csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
+$csrf->checkPost(WEB_ROOT . '/admin/users/');
 $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/'); // read-only users can't delete or change data
 $pdo = $deeb->cnxx;
 
 $page_title = 'Reset Password';
 $software_section = 'system';
 
-$new_username = is_string($_GET['new_username'] ?? null) ? $_GET['new_username'] : '';
-$display = is_string($_GET['display'] ?? null) ? $_GET['display'] : '';
+$new_username = is_string($_POST['new_username'] ?? null) ? $_POST['new_username'] : '';
+$display = is_string($_POST['display'] ?? null) ? $_POST['display'] : '';
+$post_once = DomainMOD\Form::postOnceId();
 $_SESSION['s_message_success'] = $_SESSION['s_message_success'] ?? '';
 $_SESSION['s_message_danger'] = $_SESSION['s_message_danger'] ?? '';
 
@@ -85,6 +86,20 @@ if ($new_username != '') {
         $_SESSION['s_message_danger'] .= _('To change your own password, use the Security page under Settings.') . '<BR>';
 
         header('Location: ' . WEB_ROOT . '/settings/security/');
+        exit;
+
+    } elseif (DomainMOD\Form::alreadyPosted($post_once)) {
+
+        /*
+         * The same button posted again, such as a double click's second post, which waits for the first (the session is
+         * locked while a request runs): nothing is reset, so the user doesn't get two different passwords. The first
+         * reset's message is still waiting to be shown, unless that page was already seen.
+         */
+        if ($_SESSION['s_message_success'] === '' && $_SESSION['s_message_danger'] === '') {
+            $_SESSION['s_message_info'] .= _('That password reset was already done, so it wasn\'t done again.') . '<BR>';
+        }
+
+        header('Location: edit.php?uid=' . $result->id);
         exit;
 
     } else {
@@ -185,6 +200,9 @@ if ($new_username != '') {
 
         }
 
+        // The password has changed, so this button's id has done its action (see DomainMOD\Form::alreadyPosted())
+        DomainMOD\Form::markPosted($post_once);
+
         if ($display == '1') {
 
             $_SESSION['s_message_success'] .= sprintf(_('The new password for %s is %s'), $result->username, $new_password) . '<BR>';
@@ -207,13 +225,9 @@ if ($new_username != '') {
 
 } else {
 
-    if ($_SERVER['REQUEST_METHOD'] == 'GET') {
+    $_SESSION['s_message_danger'] .= _('Enter the username.') . '<BR>';
 
-        if ($new_username == '') $_SESSION['s_message_danger'] .= _('Enter the username.') . '<BR>';
-
-        header("Location: index.php");
-        exit;
-
-    }
+    header("Location: index.php");
+    exit;
 
 }

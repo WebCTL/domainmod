@@ -32,18 +32,22 @@ require_once DIR_INC . '/head.inc.php';
 
 $system->authCheck();
 $csrf = new DomainMOD\Csrf();
-$csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
+// It has no page of its own, so an old Hide or Show Inactive link (a GET) lands back on the list it came from (the page
+// last drawn), unchanged, as a refused request does
+$csrf->checkPost($_SESSION['s_redirect'] ?? WEB_ROOT . '/');
 
-$_SESSION['s_display_inactive_assets'] = $_SESSION['s_display_inactive_assets'] ?? 0;
-if ($_SESSION['s_display_inactive_assets'] == '1') {
+/*
+ * A button goes back to the list it was on: each posts its list's address, since the page last drawn in the session can
+ * be another tab's, and it's kept to a path in this installation (see DomainMOD\System::readOnlyTarget()). A button
+ * drawn before 5.01.0 posts none, so it goes back to the page last drawn, as before.
+ */
+$return = is_string($_POST['return'] ?? null) ? $_POST['return'] : '';
+$back = $return !== '' ? $system->readOnlyTarget($return) : ($_SESSION['s_redirect'] ?? WEB_ROOT . '/');
 
-    $_SESSION['s_display_inactive_assets'] = '0';
+// The state the button asks for, rather than a flip of whatever the session holds, so a Hide Inactive button on a list
+// opened before another tab's change still hides
+$display_inactive = $_POST['display_inactive'] ?? '';
+if ($display_inactive === '0' || $display_inactive === '1') $_SESSION['s_display_inactive_assets'] = $display_inactive;
 
-} elseif ($_SESSION['s_display_inactive_assets'] == '0') {
-
-    $_SESSION['s_display_inactive_assets'] = '1';
-
-}
-
-header('Location: ' . $_SESSION['s_redirect']);
+header('Location: ' . $back);
 exit;

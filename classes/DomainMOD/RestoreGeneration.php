@@ -42,10 +42,10 @@ class RestoreGeneration
     const FILE = 'restore.generation';
     const LOCK_FILE = 'restore.generation.lock';
 
-    // A generation value: 32 lowercase hexadecimal characters
+    // A generation value: 32 lowercase hexadecimal characters (with D, so a trailing newline doesn't pass)
     public static function valid($value)
     {
-        return is_string($value) && preg_match('/^[0-9a-f]{32}$/', $value) === 1;
+        return is_string($value) && preg_match('/^[0-9a-f]{32}$/D', $value) === 1;
     }
 
     // A new random value
@@ -122,6 +122,67 @@ class RestoreGeneration
         } finally {
             fclose($lock);
         }
+    }
+
+    /*
+     * The current generation as the file has it, or '' when it's missing, unusable, or the lock can't be had within a
+     * quarter of a second. Unlike current(), it never writes one, and it never waits on a stalled restore holding the
+     * lock, so the Sign-in Log can classify a session's row from it without holding up a page (see SignInLog).
+     */
+    public static function peek()
+    {
+        $folder = self::folder();
+        if ($folder === null) return '';
+        $lock = self::openLock($folder);
+        if ($lock === false) return '';
+        try {
+            if (!self::lockWithin($lock, LOCK_SH)) return '';
+            $value = self::readFile($folder);
+            flock($lock, LOCK_UN);
+            return $value ?? '';
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    /*
+     * A generation for a new sign-in, made only when the file is missing or unusable (peek() first, see SignInLog): a new
+     * random value written under the lock, taken without waiting more than a quarter of a second, when the temp folder is
+     * writable. Returns the value in place, or '' (anything thrown, such as random_bytes() failing, gives '' too).
+     */
+    public static function initialize()
+    {
+        try {
+            $folder = self::folder();
+            if ($folder === null) return '';
+            $lock = self::openLock($folder);
+            if ($lock === false) return '';
+            try {
+                if (!self::lockWithin($lock, LOCK_EX)) return '';
+                $value = self::readFile($folder);
+                if ($value === null) {
+                    $value = self::fresh();
+                    if (!self::writeFile($folder, $value)) $value = null;
+                }
+                flock($lock, LOCK_UN);
+                return $value ?? '';
+            } finally {
+                fclose($lock);
+            }
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+    // Takes $operation (LOCK_SH or LOCK_EX) without blocking, trying for at most a quarter of a second
+    protected static function lockWithin($lock, $operation)
+    {
+        $deadline = microtime(true) + 0.25;
+        do {
+            if (flock($lock, $operation | LOCK_NB)) return true;
+            if (microtime(true) >= $deadline) return false;
+            usleep(20000);
+        } while (true);
     }
 
     // Whether $value (from a form, link, or queued job) is the current generation

@@ -208,15 +208,17 @@ class SessionLockTest extends TestCase
         $lock = strpos($page, '$schedule->getTaskLock($id)');
         $release = strpos($page, 'DomainMOD\SessionLock::release();');
         $try = strpos($page, 'try {', $release);
-        $first_task = strpos($page, "if (\$result->slug == 'cleanup')");
+        // The task runs through DomainMOD\TaskRunner::runNow()
+        $first_task = strpos($page, '->runNow($id');
         $finally = strpos($page, '} finally {');
         $reacquire = strpos($page, 'DomainMOD\SessionLock::reacquire();');
 
         $this->assertNotFalse($release);
         $this->assertTrue($lock < $release && $release < $try && $try < $first_task, 'released once the task lock is taken, before any task runs');
         $this->assertTrue($finally < $reacquire, 'taken back in the finally block, whatever the task did');
-        // and in a finally block of its own, so letting go of the task's lock can't skip it by throwing
-        $this->assertMatchesRegularExpression('/try\s*\{\s*\$schedule->releaseTaskLock\(\$id\);\s*\}\s*finally\s*\{\s*DomainMOD\\\\SessionLock::reacquire\(\);\s*\}/', $page);
+        // and in a finally block of its own, so letting go of the task's lock can't skip it by throwing (a release that
+        // throws is caught first, for the database-free response)
+        $this->assertMatchesRegularExpression('/try\s*\{\s*\$schedule->releaseTaskLock\(\$id\);\s*\}\s*catch\s*\(\\\\Throwable \$e\)\s*\{\s*\$database_failed = true;\s*\}\s*finally\s*\{\s*DomainMOD\\\\SessionLock::reacquire\(\);\s*\}/', $page);
         $this->assertLessThan(strpos($page, '$system->htmxTaskResult()'), $reacquire);
         $this->assertLessThan(strpos($page, 'header("Location: index.php")'), $reacquire);
         $this->assertSame(1, substr_count($page, 'SessionLock::release()'));
@@ -228,7 +230,9 @@ class SessionLockTest extends TestCase
         $page = $this->source('domains/edit.php');
 
         $this->assertSame(2, substr_count($page, "\$refresh->refresh(\$did, (int) \$_SESSION['s_user_id'],\n"));
-        $this->assertSame(2, substr_count($page, "array(DomainMOD\SessionLock::class, 'release'));\n"));
+        // (the third is the Redirect section's Check Now, 5.01.0, checked below)
+        $this->assertSame(3, substr_count($page, "array(DomainMOD\SessionLock::class, 'release'));\n"));
+        $this->assertMatchesRegularExpression('/try\s*\{\s*\$redirect_message = \(new DomainMOD\\\\RedirectCheck\(\$pdo\)\)->checkNow\([^;]*;\s*\}\s*finally\s*\{\s*DomainMOD\\\\SessionLock::reacquire\(\);\s*\}/', $page);
         // Each in a try block that takes the session back in its finally block, even when the refresh throws
         $this->assertSame(2, preg_match_all('/try\s*\{\s*list\(\$refreshed, \$refresh_lines, \$refresh_parts\) = \$refresh->refresh\([^;]*;\s*\}\s*finally\s*\{\s*DomainMOD\\\\SessionLock::reacquire\(\);\s*\}/', $page));
 

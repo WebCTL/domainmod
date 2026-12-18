@@ -21,7 +21,9 @@
 ?>
 <!-- App wrapper -->
 <?php
-$search_for = $search_for ?? '';
+// The sidebar search box's text: the term on the Search Results page (search/index.php), and empty elsewhere, so a
+// list's own Keyword Search never shows in it
+$sidebar_search_term = $sidebar_search_term ?? '';
 ?>
 <?php echo $layout->skipLinks(); ?>
 <div class="app-wrapper">
@@ -118,34 +120,31 @@ $search_for = $search_for ?? '';
 
                         </li>
                         <li><hr class="dropdown-divider my-1"></li><?php
-                        // The same order as the Settings menu in the sidebar
-                        foreach (array(array('/settings/profile/', 'bi-person-circle', _('User Profile')),
+                        // The same order as the Settings menu in the sidebar, with Calendar Feed only while an
+                        // administrator allows calendar feeds, and Notifications once the database update adds them
+                        // (each worked out once here, and used by the sidebar too)
+                        $menu_calendar_feed = DomainMOD\CalendarFeed::isAllowed();
+                        $menu_notifications = DomainMOD\Notify::isAvailable();
+                        $user_menu_links = array(array('/settings/profile/', 'bi-person-circle', _('User Profile')),
                                      array('/settings/display/', 'bi-display', _('Display Settings')),
                                      array('/settings/defaults/', 'bi-person-gear', _('User Defaults')),
-                                     array('/settings/security/', 'bi-shield-lock', _('Security'))) as $user_menu_link) { ?>
+                                     array('/settings/security/', 'bi-shield-lock', _('Security')));
+                        if ($menu_calendar_feed) $user_menu_links[] = array('/settings/calendar-feed/', 'bi-calendar-check', _('Calendar Feed'));
+                        if ($menu_notifications) $user_menu_links[] = array('/settings/notifications/', 'bi-bell', _('Notifications'));
+                        foreach ($user_menu_links as $user_menu_link) { ?>
 
                         <li><a class="dropdown-item d-flex align-items-center" href="<?php echo $web_root . $user_menu_link[0]; ?>"><i class="bi <?php echo $user_menu_link[1]; ?> me-2" aria-hidden="true"></i><?php echo $user_menu_link[2]; ?></a></li><?php
                         } ?>
 
                         <li><hr class="dropdown-divider my-1"></li>
 <?php
-                        // An SSO session with "Also Sign Out of" signs out with a POST carrying the session's token (see
-                        // logout.php), so these two are small forms then
-                        if (!empty($_SESSION['s_sso_id_token'])) { ?>
-                        <li><form method="post" action="<?php echo $web_root; ?>/logout.php" class="m-0"><?php echo (new DomainMOD\Csrf())->field(); ?><button type="submit" class="dropdown-item d-flex align-items-center"><i class="bi bi-box-arrow-right me-2" aria-hidden="true"></i><?php echo _('Logout'); ?></button></form></li><?php
-                        } else { ?>
-                        <li><a class="dropdown-item d-flex align-items-center" href="<?php echo $web_root; ?>/logout.php"><i class="bi bi-box-arrow-right me-2" aria-hidden="true"></i><?php echo _('Logout'); ?></a></li><?php
-                        } ?>
+                        // Signing out is a POST carrying the session's token (see logout.php), so following a link never
+                        // signs anyone out, and these two are small forms ?>
+                        <li><form method="post" action="<?php echo $web_root; ?>/logout.php" class="m-0"><?php echo (new DomainMOD\Csrf())->field(); ?><button type="submit" class="dropdown-item d-flex align-items-center"><i class="bi bi-box-arrow-right me-2" aria-hidden="true"></i><?php echo _('Logout'); ?></button></form></li>
                     </ul>
                 </li>
-                <li class="nav-item"><?php
-                    if (!empty($_SESSION['s_sso_id_token'])) { ?>
-                    <form method="post" action="<?php echo $web_root; ?>/logout.php" class="m-0"><?php echo (new DomainMOD\Csrf())->field(); ?><button type="submit" class="nav-link border-0 bg-transparent" aria-label="<?php echo _('Logout'); ?>"><i class="bi bi-box-arrow-right"></i></button></form><?php
-                    } else { ?>
-                    <a class="nav-link" href="<?php echo $web_root; ?>/logout.php" role="button" aria-label="<?php echo _('Logout'); ?>">
-                        <i class="bi bi-box-arrow-right"></i>
-                    </a><?php
-                    } ?>
+                <li class="nav-item">
+                    <form method="post" action="<?php echo $web_root; ?>/logout.php" class="m-0"><?php echo (new DomainMOD\Csrf())->field(); ?><button type="submit" class="nav-link border-0 bg-transparent" aria-label="<?php echo _('Logout'); ?>"><i class="bi bi-box-arrow-right" aria-hidden="true"></i></button></form>
                 </li>
             </ul>
         </div>
@@ -158,8 +157,8 @@ $search_for = $search_for ?? '';
         <!-- Brand logo (on a light background in light mode. Dark mode draws the lettering light, see base.css) -->
         <div class="sidebar-brand domainmod-css-logo-background-colour">
             <a href="<?php echo $web_root; ?>/" class="brand-link logo-switch">
-                <img src="<?php echo $web_root; ?>/images/logo-mini.png" alt="DomainMOD Logo Mini" class="brand-image-xl logo-xs">
-                <img src="<?php echo $web_root; ?>/images/logo.png" alt="DomainMOD Logo" class="brand-image-xs logo-xl domainmod-logo-image">
+                <img src="<?php echo $web_root; ?>/images/logo-mini.png" alt="<?php echo htmlspecialchars(_('DomainMOD Logo Mini'), ENT_QUOTES, 'UTF-8'); ?>" class="brand-image-xl logo-xs">
+                <img src="<?php echo $web_root; ?>/images/logo.png" alt="<?php echo htmlspecialchars(_('DomainMOD Logo'), ENT_QUOTES, 'UTF-8'); ?>" class="brand-image-xs logo-xl domainmod-logo-image">
                 <!-- Dark mode only: the same image again, cropped to the red icon and laid over the off-white logo -->
                 <img src="<?php echo $web_root; ?>/images/logo.png" alt="" class="brand-image-xs logo-xl domainmod-logo-icon">
             </a>
@@ -167,17 +166,19 @@ $search_for = $search_for ?? '';
 
         <div class="sidebar-wrapper">
 
-            <!-- Domain search, a soft filled field with the search button inside it, at the start -->
-            <form class="sidebar-search" role="search" aria-label="<?php echo _('Domain Search'); ?>" action="<?php echo $web_root; ?>/domains/index.php">
-                <label for="sidebar-domain-search-input" class="visually-hidden"><?php echo _('Domain Search'); ?></label>
+            <!-- Search (domains, subdomains, hosting, and SSL certificates, on the Search Results page), a soft filled field
+                 with the search button inside it, at the start -->
+            <form class="sidebar-search" role="search" aria-label="<?php echo _('Search'); ?>" action="<?php echo $web_root; ?>/search/">
+                <label for="sidebar-search-input-all" class="visually-hidden"><?php echo _('Search'); ?></label>
                 <div class="domainmod-css-search-field domainmod-css-search-filled">
-                    <input type="search" id="sidebar-domain-search-input" name="search_for" class="form-control form-control-sm" placeholder="<?php echo _('Search domains'); ?>" autocomplete="off"<?php if ($search_for && $search_for != '') echo ' value="' . $search_for . '"'; ?>>
+                    <input type="search" id="sidebar-search-input-all" name="q" class="form-control form-control-sm" placeholder="<?php echo _('Search'); ?>" autocomplete="off" aria-describedby="sidebar-search-input-all-hint"<?php if ($sidebar_search_term !== '') echo ' value="' . htmlspecialchars($sidebar_search_term, ENT_QUOTES, 'UTF-8') . '"'; ?>>
                     <button class="domainmod-css-search-submit" type="submit" aria-label="<?php echo _('Search'); ?>"><i class="bi bi-search" aria-hidden="true"></i></button>
                 </div>
+                <span id="sidebar-search-input-all-hint" class="visually-hidden"><?php echo _('Searches domains, subdomains, hosting, and SSL certificates.'); ?></span>
             </form>
 
             <!-- Menu filter (AdminLTE's sidebar search, which narrows the menu below as you type), a smaller plain field that
-                 steps back from the domain search -->
+                 steps back from the search -->
             <div class="sidebar-search" role="search" aria-label="<?php echo _('Filter the Menu'); ?>">
                 <label for="sidebar-search-input" class="visually-hidden"><?php echo _('Filter the Menu'); ?></label>
                 <div class="domainmod-css-search-field domainmod-css-search-quiet">

@@ -73,11 +73,15 @@ class AtRiskSummary
         $autorenew = (int) ($reasons['autorenew'] ?? 0);
         $lock = (int) ($reasons['lock'] ?? 0);
         if ($autorenew > 0) {
+            /* TRANSLATORS: A clause in the list that goes into "Of the at-risk domains expiring in the next %1$s days,
+               %2$s.", such as "all have auto-renewal off and 1 has the transfer lock off". */
             $parts[] = $autorenew === $expiring && $expiring > 1 ? _('all have auto-renewal off')
                 // TRANSLATORS: %s is a number of items
                 : sprintf(ngettext('%s has auto-renewal off', '%s have auto-renewal off', $autorenew), number_format($autorenew));
         }
         if ($lock > 0) {
+            /* TRANSLATORS: A clause in the list that goes into "Of the at-risk domains expiring in the next %1$s days,
+               %2$s.", such as "1 has auto-renewal off and all have the transfer lock off". */
             $parts[] = $lock === $expiring && $expiring > 1 ? _('all have the transfer lock off')
                 // TRANSLATORS: %s is a number of items
                 : sprintf(ngettext('%s has the transfer lock off', '%s have the transfer lock off', $lock), number_format($lock));
@@ -85,7 +89,18 @@ class AtRiskSummary
         if (!$parts) return '';
         /* TRANSLATORS: %1$s is a number of days, and %2$s a list such as "all have auto-renewal off and 1 has the
            transfer lock off". */
-        return sprintf(_('Of the at-risk domains expiring in the next %1$s days, %2$s.'), number_format($days), self::joinList($parts));
+        return sprintf(ngettext('Of the at-risk domains expiring in the next %1$s day, %2$s.',
+            'Of the at-risk domains expiring in the next %1$s days, %2$s.', (int) $days), number_format($days), self::joinList($parts));
+    }
+
+    // At-Risk Domains' line about the domains marked to drop with auto-renewal on, '' when there are none
+    public static function domainsDropping(array $reasons)
+    {
+        $dropping = (int) ($reasons['dropping'] ?? 0);
+        if ($dropping === 0) return '';
+        // TRANSLATORS: %s is a number of domains marked Drop on Renew or Drop
+        return sprintf(ngettext('%s domain is marked to drop, but auto-renewal is on, so its registrar may renew it.',
+            '%s domains are marked to drop, but auto-renewal is on, so their registrar may renew them.', $dropping), number_format($dropping));
     }
 
     // At-Risk Domains' line about the registry, '' when no domain is on hold or being deleted or restored
@@ -111,14 +126,18 @@ class AtRiskSummary
         if ($total <= 0) return '';
         if ($in_window <= 0) {
             // TRANSLATORS: %s is a number of days
-            if ($total === 1) return sprintf(_('It doesn\'t expire in the next %s days.'), number_format($days));
+            if ($total === 1) return sprintf(ngettext('It doesn\'t expire in the next %s day.', 'It doesn\'t expire in the next %s days.',
+                (int) $days), number_format($days));
             // TRANSLATORS: %s is a number of days
-            return sprintf(_('None of them expire in the next %s days.'), number_format($days));
+            return sprintf(ngettext('None of them expire in the next %s day.', 'None of them expire in the next %s days.', (int) $days),
+                number_format($days));
         }
         // TRANSLATORS: %s is a number of days
-        if ($total === 1) return sprintf(_('It expires in the next %s days.'), number_format($days));
+        if ($total === 1) return sprintf(ngettext('It expires in the next %s day.', 'It expires in the next %s days.', (int) $days),
+            number_format($days));
         // TRANSLATORS: %s is a number of days
-        if ($in_window >= $total) return sprintf(_('All of them expire in the next %s days.'), number_format($days));
+        if ($in_window >= $total) return sprintf(ngettext('All of them expire in the next %s day.', 'All of them expire in the next %s days.',
+            (int) $days), number_format($days));
         // TRANSLATORS: %1$s is a number of items and %2$s a number of days
         return sprintf(ngettext('%1$s of them expires in the next %2$s days.', '%1$s of them expire in the next %2$s days.', $in_window),
             number_format($in_window), number_format($days));
@@ -145,6 +164,12 @@ class AtRiskSummary
         if ($domain > 0) {
             // TRANSLATORS: %s is a number of items
             $parts[] = sprintf(ngettext('%s is on a domain with a problem', '%s are on a domain with a problem', $domain), number_format($domain));
+        }
+        // An Order Expiry Date in the window or past (see SslOrderDate)
+        $order = (int) ($reasons['order'] ?? 0);
+        if ($order > 0) {
+            // TRANSLATORS: %s is a number of SSL certificates
+            $parts[] = sprintf(ngettext('%s has an order that ends soon or has ended', '%s have an order that ends soon or has ended', $order), number_format($order));
         }
         if (!$parts) return '';
         // TRANSLATORS: %s is a list such as "3 expire in the next 30 days and 2 are on a domain with a problem".
@@ -186,7 +211,7 @@ class AtRiskSummary
 
     /*
      * The Dashboard's hint under "16 domains are at risk": what they're made of, as "10 overdue, 1 within 3 days, 6 with
-     * auto-renewal off, and 1 with the transfer lock off." The reasons overlap (a domain can have more than one), as
+     * auto-renewal off, 1 with the transfer lock off, and 1 marked to drop with auto-renewal on." The reasons overlap (a domain can have more than one), as
      * on the report, and they're in order of urgency: what's overdue, then what's due within 3 days.
      */
     public static function dashboardDomains(array $reasons)
@@ -207,6 +232,9 @@ class AtRiskSummary
         $count = (int) ($reasons['registry'] ?? 0);
         // TRANSLATORS: %s is a number of domains
         if ($count > 0) $parts[] = sprintf(ngettext('%s on hold, or being deleted or restored, at the registry', '%s on hold, or being deleted or restored, at the registry', $count), number_format($count));
+        $count = (int) ($reasons['dropping'] ?? 0);
+        // TRANSLATORS: %s is a number of domains marked Drop on Renew or Drop whose auto-renewal is still on
+        if ($count > 0) $parts[] = sprintf(ngettext('%s marked to drop with auto-renewal on', '%s marked to drop with auto-renewal on', $count), number_format($count));
         return self::sentence($parts);
     }
 
@@ -228,6 +256,10 @@ class AtRiskSummary
         }
         // TRANSLATORS: %s is a number of items
         if ($domain > 0) $parts[] = sprintf(ngettext('%s on a domain with a problem', '%s on a domain with a problem', $domain), number_format($domain));
+        // An Order Expiry Date in the window or past (see SslOrderDate)
+        $order = (int) ($reasons['order'] ?? 0);
+        // TRANSLATORS: %s is a number of SSL certificates, on the Dashboard's at-risk line
+        if ($order > 0) $parts[] = sprintf(ngettext('%s with an order ending or ended', '%s with an order ending or ended', $order), number_format($order));
         return self::sentence($parts);
     }
 

@@ -213,6 +213,23 @@ class ChangeHistoryListTest extends TestCase
             'op_note' => '', 'op_note_code' => '', 'op_action' => '', 'last_delete_id' => null), $values);
     }
 
+    // A fee page's note says what happened to the fee: added, deleted (small fixes batch 4, it read "was changed"), or
+    // changed, for each of the three fee pages' actions
+    public function testAFeeNoteSaysWhetherTheFeeWasAddedDeletedOrChanged()
+    {
+        $columns = new ChangeHistoryListColumns(array('s_default_timezone' => 'UTC'));
+        $note = function ($action) use ($columns) {
+            return $columns->noteText($this->row(array('op_note_code' => 'fee', 'op_note' => 'Example Registrar (.net)', 'op_action' => $action)));
+        };
+        foreach (array('registrar', 'ssl', 'hosting') as $kind) {
+            $this->assertSame('The fee for Example Registrar (.net) was added.', $note($kind . '_fee_add'), $kind);
+            $this->assertSame('The fee for Example Registrar (.net) was deleted.', $note($kind . '_fee_delete'), $kind);
+            $this->assertSame('The fee for Example Registrar (.net) was changed.', $note($kind . '_fee_edit'), $kind);
+        }
+        // A note that isn't a fee page's is shown as it is
+        $this->assertSame('Bulk note', $columns->noteText($this->row(array('op_note' => 'Bulk note', 'op_action' => 'registrar_fee_delete'))));
+    }
+
     public function testCellsDecodeStoredTextAndEscapeItOnce()
     {
         $columns = new ChangeHistoryListColumns(array('s_default_timezone' => 'Pacific/Honolulu'));
@@ -299,6 +316,37 @@ class ChangeHistoryListTest extends TestCase
         $this->assertSame('.com', $read['TLD']);
     }
 
+    // A domain's redirect addresses are kept left to right in their cells and snapshots, but an empty one reads None
+    public function testRedirectAddressesAreKeptLeftToRight()
+    {
+        $columns = new ChangeHistoryListColumns(array('s_default_timezone' => 'UTC'));
+        $cells = $columns->cells($this->row(array('field' => 'redirect_url', 'old_value' => '',
+            'new_value' => 'https://example.net/a?b=1&amp;c=2')), '');
+        $this->assertSame('None', $cells[4]);
+        $this->assertSame('<bdi dir="ltr">https://example.net/a?b=1&amp;amp;c=2</bdi>', $cells[5]);
+        $cells = $columns->cells($this->row(array('field' => 'redirect_found_http', 'old_value' => 'https://example.org/',
+            'new_value' => 'https://example.net/(path not shown)', 'source' => 'redirect_check')), '');
+        $this->assertSame('<bdi dir="ltr">https://example.org/</bdi>', $cells[4]);
+        $lines = $columns->snapshotLines($this->row(array('change_type' => 'delete', 'snapshot' => json_encode(array(
+            'redirect_url' => array('v' => 'example.net'), 'function' => array('v' => 'Parked'))))));
+        $marked = array();
+        foreach ($lines as $line) $marked[$line[1]] = !empty($line[2]);
+        $this->assertTrue($marked['example.net']);
+        $this->assertFalse($marked['Parked']);
+        $lines = $columns->snapshotLines($this->row(array('change_type' => 'delete', 'snapshot' => json_encode(array(
+            'redirect_url' => array('v' => ''))))));
+        $this->assertSame('None', $lines[0][1]);
+        $this->assertEmpty($lines[0][2]);
+        // The export's plain columns keep a redirect address exactly as stored, and decode the other fields once
+        $this->assertSame('https://example.net/a?b=1&amp;c=2', $columns->plainFor('redirect_url', 'https://example.net/a?b=1&amp;c=2'));
+        $this->assertSame('https://example.net/&amp;', $columns->plainFor('redirect_found_https', 'https://example.net/&amp;'));
+        $this->assertSame('R&D', $columns->plainFor('function', 'R&amp;D'));
+        $export = preg_replace('/\s+/', ' ', (string) file_get_contents(DIR_ROOT . '/history/index.php'));
+        $this->assertStringContainsString('$cell($list_columns->plainFor($row->field, $row->old_value)),', $export);
+        $this->assertStringContainsString('$cell($list_columns->plainFor($row->field, $row->new_value)),', $export);
+        $this->assertStringContainsString('if (in_array((string) $snapshot_key, DomainMOD\ChangeHistory::RAW_FIELDS, true)) continue;', $export);
+    }
+
     // A Notes change that only added lines says so in From
     public function testANotesChangeThatOnlyAddedLinesSaysNothingWasRemoved()
     {
@@ -369,7 +417,7 @@ class ChangeHistoryListTest extends TestCase
         $this->assertCount(1, $map[$source]);
         $this->assertStringStartsWith("CASE ch.source WHEN 'user' THEN 'Add or Edit Page' WHEN 'bulk' THEN 'Bulk Updater'", $map[$source][0]);
         $this->assertStringContainsString(" WHEN 'system' THEN 'DomainMOD' ", $map[$source][0]);
-        $this->assertStringEndsWith(" WHEN 'sso' THEN 'Single Sign-On' ELSE ch.source END", $map[$source][0]);
+        $this->assertStringEndsWith(" WHEN 'sso' THEN 'Single Sign-On' WHEN 'redirect_check' THEN 'Redirect Check' ELSE ch.source END", $map[$source][0]);
         foreach (ChangeHistory::SOURCES as $code) {
             $this->assertStringContainsString(" WHEN '" . $code . "' THEN "
                 . ChangeHistoryListColumns::sqlText(ChangeHistoryListColumns::sourceName($code)) . ' ', $map[$source][0], $code);

@@ -102,13 +102,15 @@ $missing_figure = function ($type) use ($missing_fees) {
 };
 
 // The next 30 days' renewals, as the Upcoming Renewals report's 30-day tile counts them: how many and what they'll
-// cost, just how many when any of them is missing a fee or a rate (the cost would leave those out), or a muted "None"
+// cost, just how many when any of them is missing a fee or a rate (the cost would leave those out), or a muted "None".
+// All's line is every type's figures added together, as the All Renewals report's 30-day tile shows them.
 $upcoming_figure = function ($type) use ($upcoming, $money) {
     if (!isset($upcoming[$type])) return null;
     $count = $upcoming[$type]['count'];
     $days = DomainMOD\ReportFigures::UPCOMING_DAYS;
-    if ($count === 0) return array('text' => _('None'), 'spoken' => sprintf(_('no renewals in the next %s days'), $days),
-        'tone' => 'none');
+    if ($count === 0) return array('text' => _('None'),
+        // TRANSLATORS: %s is a number of days
+        'spoken' => sprintf(ngettext('no renewals in the next %s day', 'no renewals in the next %s days', $days), $days), 'tone' => 'none');
     if ($upcoming[$type]['missing'] > 0) return array('text' => number_format($count),
         'spoken' => sprintf(ngettext('%1$s renewal in the next %2$s days', '%1$s renewals in the next %2$s days', $count),
             number_format($count), $days), 'tone' => '');
@@ -136,6 +138,35 @@ $total_costs_figure = function ($type) use ($cost_totals, $money) {
         'spoken' => sprintf(_('%s a year in total'), $cost), 'tone' => '');
 };
 
+// The domains for sale (from the 5.01.0 database update, see DomainMOD\DomainInvesting), or null before it
+$for_sale_count = $figures->forSaleCount();
+
+// This calendar year's profit or loss, as Profit and Loss's By Year shows this year's net (see
+// ReportFigures::profitLossThisYear()), or null before the ledger is there (the 5.01.0 database update)
+$profit_loss = $figures->profitLossThisYear();
+
+// How many domains overdue or due in the next 30 days are still Undecided on Renew or Drop (see
+// ReportFigures::undecidedRenewals()), or null before the 5.01.0 database update adds the decision columns
+$undecided_count = $figures->undecidedRenewals();
+
+// Profit and Loss's figure: this year's profit or loss in the user's currency, shown as the report shows it (exact, in
+// the currency it was worked out in), "Broke even this year" when it nets to zero, "Nothing recorded this year" (as the
+// report says "Nothing Recorded Yet") with no entries this year, or no figure when every entry this year is left out
+// for having no conversion rate, since its Net would then leave out everything recorded
+$profit_loss_figure = function ($profit_loss) use ($currency) {
+    if ($profit_loss === null) return '';
+    if ($profit_loss['entries'] === 0) return _('Nothing recorded this year');
+    if ($profit_loss['valued'] === 0) return '';
+    $net = $profit_loss['net'];
+    $sign = DomainMOD\DomainLedger::compare($net, '0');
+    if ($sign === 0) return _('Broke even this year');
+    $amount = $profit_loss['report']->moneyText($currency, ltrim($net, '-'));
+    // TRANSLATORS: This year's profit on the Reporting page's Profit and Loss tile. %s is an amount, such as "$1,240.00".
+    if ($sign > 0) return sprintf(_('%s profit this year'), $amount);
+    // TRANSLATORS: This year's loss on the Reporting page's Profit and Loss tile. %s is an amount, such as "$310.00".
+    return sprintf(_('%s loss this year'), $amount);
+};
+
 // Whether nothing in Needs Attention has anything to show. Until the Data Warehouse's problems are counted here (with
 // its on/off switch, held/dw-switch.patch), an installation with a Data Warehouse server never gets the all-clear,
 // since Potential Problems may list something.
@@ -155,9 +186,14 @@ if ($attention_clear) { ?>
 } ?>
 <div class="row g-3"><?php
     if ($hosting_available) {
-        $atrisk_description = sprintf(_("What's overdue or needs attention in the next %s days, and hosting renewals to confirm"), DomainMOD\Reporting::AT_RISK_DAYS);
+        // TRANSLATORS: %s is a number of days
+        $atrisk_description = sprintf(ngettext("What's overdue or needs attention in the next %s day, and hosting renewals to confirm",
+            "What's overdue or needs attention in the next %s days, and hosting renewals to confirm", DomainMOD\Reporting::AT_RISK_DAYS),
+            DomainMOD\Reporting::AT_RISK_DAYS);
     } else {
-        $atrisk_description = sprintf(_("What's overdue or needs attention in the next %s days"), DomainMOD\Reporting::AT_RISK_DAYS);
+        // TRANSLATORS: %s is a number of days
+        $atrisk_description = sprintf(ngettext("What's overdue or needs attention in the next %s day",
+            "What's overdue or needs attention in the next %s days", DomainMOD\Reporting::AT_RISK_DAYS), DomainMOD\Reporting::AT_RISK_DAYS);
     }
     // Red, as the one card that's urgent (Greg's choice, 2026-11-27)
     echo $layout->landingLinks(_('At-Risk Renewals'), $atrisk_description, $with_figures(DomainMOD\ReportTypes::menu('atrisk', $hosting_available),
@@ -173,7 +209,10 @@ if ($attention_clear) { ?>
     // Every report that comes in more than one type is a menu card listing them, with All first where there's a view of
     // every type together, and a single report is a tile (Greg's choice, 2026-11-26). Each report's switch reaches the
     // other types. Upcoming Renewals comes first, since its figures are what to act on (Greg's choice, 2026-11-27).
-    echo $layout->landingLinks(_('Upcoming Renewals'), sprintf(_('What renewals will cost, month by month, and in the next %s days'), DomainMOD\ReportFigures::UPCOMING_DAYS), $with_figures(DomainMOD\ReportTypes::menu('renewals', $hosting_available),
+    // TRANSLATORS: %s is a number of days
+    $renewals_description = sprintf(ngettext('What renewals will cost, month by month, and in the next %s day',
+        'What renewals will cost, month by month, and in the next %s days', DomainMOD\ReportFigures::UPCOMING_DAYS), DomainMOD\ReportFigures::UPCOMING_DAYS);
+    echo $layout->landingLinks(_('Upcoming Renewals'), $renewals_description, $with_figures(DomainMOD\ReportTypes::menu('renewals', $hosting_available),
         DomainMOD\ReportTypes::types('renewals', $hosting_available), $upcoming_figure), 'bi-calendar-event', 'info');
     echo $layout->landingLinks(_('Renewal Calendar'), _('What renews on each day'), DomainMOD\ReportTypes::calendarMenu($hosting_available), 'bi-calendar3', 'info'); ?>
 </div>
@@ -195,7 +234,32 @@ if ($attention_clear) { ?>
             // The potential yearly saving, as SSL Price Comparison's Potential Savings totals it, when there is one
             $ssl_saving !== null && round($ssl_saving['total'], 2) > 0 ? array('text' => sprintf(_('Save %s a year'), $money($ssl_saving['total'])),
                 'spoken' => sprintf(_('save %s a year'), $money($ssl_saving['total'])), 'tone' => '') : array())), 'bi-tags'); ?>
-</div>
+</div><?php
+// Domain Investing (Greg's choice, 2026-12-06): the domains for sale, Profit and Loss, and Renew or Drop side by side,
+// after Costs, shown once any of them is there
+if ($for_sale_count !== null || $profit_loss !== null || $undecided_count !== null) { ?>
+<h2 class="h5 mt-4 mb-3"><?php echo _('Domain Investing'); ?></h2>
+<div class="row g-3"><?php
+    // The domains for sale, a tile that opens the Domains for Sale page with its downloads
+    if ($for_sale_count !== null) {
+        echo $layout->landingTile('/domains/for-sale.php', _('Domains for Sale'), _('Your domains for sale, with a page and a CSV to upload anywhere'), 'bi-shop', 'secondary',
+            sprintf(ngettext('%s domain for sale', '%s domains for sale', $for_sale_count), number_format($for_sale_count)));
+    }
+
+    // Profit and Loss, once the ledger is there, with this year's profit or loss
+    if ($profit_loss !== null) {
+        echo $layout->landingTile('/reporting/domains/profit-loss.php', _('Profit and Loss'), _('What each domain cost and earned, by domain, period, or group'), 'bi-graph-up-arrow', 'secondary',
+            $profit_loss_figure($profit_loss));
+    }
+
+    // Renew or Drop (from the 5.01.0 database update, see DomainMOD\RenewOrDropReport), with how many domains overdue or
+    // due in the next 30 days are still Undecided
+    if ($undecided_count !== null) {
+        echo $layout->landingTile('/domains/renew-or-drop.php?days=' . DomainMOD\ReportFigures::UPCOMING_DAYS, _('Renew or Drop'), _('Decide which domains to renew and which to let go before each renewal'), 'bi-signpost-split', 'secondary',
+            sprintf(ngettext('%1$s undecided domain, overdue or due in the next %2$s days', '%1$s undecided domains, overdue or due in the next %2$s days', $undecided_count), number_format($undecided_count), DomainMOD\ReportFigures::UPCOMING_DAYS));
+    } ?>
+</div><?php
+} ?>
 <?php require_once DIR_INC . '/layout/footer.inc.php'; ?>
 </body>
 </html>

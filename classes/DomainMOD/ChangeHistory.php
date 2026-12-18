@@ -63,9 +63,12 @@ class ChangeHistory
     const SOURCE_ACCOUNT = 'account';
     // From 5.0.0, single sign-on's own writes at sign-in: linking by email, creating a user, and roles from groups
     const SOURCE_SSO = 'sso';
+    // From 5.01.0, the Check Redirects task and a domain's Check Now (see RedirectCheck)
+    const SOURCE_REDIRECT_CHECK = 'redirect_check';
 
     const SOURCES = array('user', 'bulk', 'csv_import', 'queue', 'ssl_queue', 'refresh', 'scheduled_refresh', 'asset',
-        'maintenance', 'custom_field', 'watch_list', 'api', 'upgrade', 'restore', 'system', 'segment', 'admin', 'account', 'sso');
+        'maintenance', 'custom_field', 'watch_list', 'api', 'upgrade', 'restore', 'system', 'segment', 'admin', 'account', 'sso',
+        'redirect_check');
 
     // The most a stored value holds (a TEXT column), in bytes
     const MAX_VALUE_BYTES = 65535;
@@ -125,6 +128,8 @@ class ChangeHistory
         'host_acct' => array('table' => 'hosting_provider_accounts', 'name' => '', 'field_data' => '', 'field_id' => '', 'fields' => '', 'fee_table' => ''),
         'owner' => array('table' => 'owners', 'name' => 'name', 'field_data' => '', 'field_id' => '', 'fields' => '', 'fee_table' => ''),
         'category' => array('table' => 'categories', 'name' => 'name', 'field_data' => '', 'field_id' => '', 'fields' => '', 'fee_table' => ''),
+        // From the 5.01.0 update, the Marketplaces list (DomainInvesting)
+        'market' => array('table' => 'marketplaces', 'name' => 'name', 'field_data' => '', 'field_id' => '', 'fields' => '', 'fee_table' => ''),
         'dns' => array('table' => 'dns', 'name' => 'name', 'field_data' => '', 'field_id' => '', 'fields' => '', 'fee_table' => ''),
         'ip' => array('table' => 'ip_addresses', 'name' => 'name', 'field_data' => '', 'field_id' => '', 'fields' => '', 'fee_table' => ''),
         'dom_fee' => array('table' => 'fees', 'name' => '', 'field_data' => '', 'field_id' => '', 'fields' => '', 'fee_table' => ''),
@@ -174,7 +179,7 @@ class ChangeHistory
     const TYPE_GROUPS = array(
         'items' => array('domain', 'subdomain', 'hosting', 'ssl', 'watch'),
         'assets' => array('registrar', 'reg_acct', 'host_prov', 'host_acct', 'ssl_prov', 'ssl_acct', 'owner', 'category',
-            'dns', 'ip', 'dom_fee', 'host_fee', 'ssl_fee', 'host_type', 'ssl_type'),
+            'market', 'dns', 'ip', 'dom_fee', 'host_fee', 'ssl_fee', 'host_type', 'ssl_type'),
         'segments' => array('segment'),
         'fields' => array('dom_field', 'host_field', 'ssl_field'),
         'admin' => array('setting', 'sso', 'user', 'user_set', 'task', 'system'));
@@ -183,7 +188,9 @@ class ChangeHistory
      * The recorded columns of each item type, and how each compares: 'text' as stored, 'long' (notes) by hash and length,
      * 'date' as Y-m-d (an unset date as blank), 'id' and 'int' as whole numbers (an id also keeps the referenced asset's name), 'cost' as a
      * two-decimal amount with its fee's currency, and 'money' (a fee's own amounts, from 5.0.0) as a two-decimal amount
-     * with the row's own currency_id, read in the same capture. A secret is never here: see SECRET. Everything else (fee_id, fee_fixed, tld, the insert-only columns,
+     * with the row's own currency_id, read in the same capture. 'raw' (from 5.01.0, a domain's Redirects To) compares as
+     * 'text' but is stored as plain ASCII rather than HTML-escaped text, so it's shown and exported exactly as stored,
+     * never decoded first (see RAW_FIELDS). A secret is never here: see SECRET. Everything else (fee_id, fee_fixed, tld, the insert-only columns,
      * update_time, and the registry status columns) isn't recorded. A watched domain's check results (its stage, expiry
      * date, registrar, and statuses) are recorded with ChangeHistoryOperation::record() by WatchCheck, not compared.
      */
@@ -191,10 +198,13 @@ class ChangeHistory
         'domain' => array('domain' => 'text', 'account_id' => 'id', 'owner_id' => 'id', 'registrar_id' => 'id',
             'expiry_date' => 'date', 'cat_id' => 'id', 'dns_id' => 'id', 'ip_id' => 'id', 'service_id' => 'id',
             'function' => 'text', 'notes' => 'long', 'autorenew' => 'int', 'privacy' => 'int', 'active' => 'int',
-            'total_cost' => 'cost'),
+            'total_cost' => 'cost', 'redirect_url' => 'raw', 'redirect_type' => 'int', 'for_sale' => 'int',
+            'asking_price' => 'text', 'min_offer' => 'text', 'sale_currency_id' => 'id', 'for_sale_date' => 'date',
+            'status_date' => 'date', 'renewal_decision' => 'int', 'renewal_decision_expiry' => 'date',
+            'renewal_decision_date' => 'date'),
         'ssl' => array('name' => 'text', 'domain_id' => 'id', 'subdomain_id' => 'id', 'account_id' => 'id', 'owner_id' => 'id',
             'ssl_provider_id' => 'id', 'type_id' => 'id', 'ip_id' => 'id', 'cat_id' => 'id', 'expiry_date' => 'date',
-            'notes' => 'long', 'active' => 'int', 'total_cost' => 'cost'),
+            'order_expiry_date' => 'date', 'notes' => 'long', 'active' => 'int', 'total_cost' => 'cost'),
         'hosting' => array('name' => 'text', 'account_id' => 'id', 'owner_id' => 'id', 'hosting_id' => 'id',
             'type_id' => 'id', 'ip_id' => 'id', 'cat_id' => 'id', 'hostname' => 'text', 'billing_term' => 'int',
             'renewal_day' => 'int', 'expiry_date' => 'date', 'autorenew' => 'int', 'notes' => 'long', 'active' => 'int',
@@ -214,6 +224,7 @@ class ChangeHistory
             'reseller' => 'int'),
         'owner' => array('name' => 'text', 'notes' => 'long'),
         'category' => array('name' => 'text', 'stakeholder' => 'text', 'notes' => 'long'),
+        'market' => array('name' => 'text', 'url' => 'text', 'notes' => 'long'),
         'dns' => array('name' => 'text', 'dns1' => 'text', 'dns2' => 'text', 'dns3' => 'text', 'dns4' => 'text', 'dns5' => 'text',
             'dns6' => 'text', 'dns7' => 'text', 'dns8' => 'text', 'dns9' => 'text', 'dns10' => 'text', 'ip1' => 'text',
             'ip2' => 'text', 'ip3' => 'text', 'ip4' => 'text', 'ip5' => 'text', 'ip6' => 'text', 'ip7' => 'text', 'ip8' => 'text',
@@ -234,14 +245,15 @@ class ChangeHistory
         'setting' => array('email_address' => 'text', 'expiration_days' => 'int', 'email_signature' => 'id',
             'currency_converter' => 'text', 'use_smtp' => 'int', 'smtp_server' => 'text', 'smtp_protocol' => 'text',
             'smtp_port' => 'text', 'smtp_email_address' => 'text', 'smtp_username' => 'text', 'debug_mode' => 'int',
-            'local_php_log' => 'int', 'two_factor_required' => 'int', 'password_sign_in_admins_only' => 'int', 'history_retention_months' => 'int',
+            'local_php_log' => 'int', 'two_factor_required' => 'int', 'password_sign_in_admins_only' => 'int', 'history_retention_months' => 'int', 'sign_in_log_days' => 'int',
             'use_watch_list' => 'int', 'full_url' => 'text', 'default_category_domains' => 'id', 'default_category_ssl' => 'id',
             'default_category_hosting' => 'id', 'default_dns' => 'id', 'default_host' => 'id',
             'default_ip_address_domains' => 'id', 'default_ip_address_ssl' => 'id', 'default_ip_address_hosting' => 'id',
             'default_owner_domains' => 'id', 'default_owner_ssl' => 'id', 'default_owner_hosting' => 'id',
             'default_registrar' => 'id', 'default_registrar_account' => 'id', 'default_ssl_provider_account' => 'id',
             'default_ssl_type' => 'id', 'default_ssl_provider' => 'id', 'default_hosting_provider_account' => 'id',
-            'default_hosting_type' => 'id'),
+            'default_hosting_type' => 'id', 'health_checks' => 'text', 'for_sale_title' => 'text', 'for_sale_intro' => 'text',
+            'for_sale_contact' => 'text', 'for_sale_language' => 'text', 'record_renewals' => 'int', 'allow_calendar_feeds' => 'int'),
         'user' => array('first_name' => 'text', 'last_name' => 'text', 'username' => 'text', 'email_address' => 'text',
             'admin' => 'int', 'read_only' => 'int', 'active' => 'int', 'password_sign_in' => 'int', 'sso_allowed' => 'int'),
         // The single sign-on provider's settings (from 5.0.0, see Sso)
@@ -261,8 +273,13 @@ class ChangeHistory
             'display_domain_expiry_date' => 'int', 'display_domain_category' => 'int', 'display_domain_dns' => 'int',
             'display_domain_host' => 'int', 'display_domain_ip' => 'int', 'display_domain_tld' => 'int',
             'display_domain_fee' => 'int', 'display_domain_lock' => 'int', 'display_domain_live_dns' => 'int',
+            'display_domain_health' => 'int', 'display_domain_for_sale' => 'int', 'display_domain_asking_price' => 'int',
+            'display_domain_min_offer' => 'int', 'display_domain_listed_on' => 'int', 'display_domain_offers' => 'int',
+            'display_domain_highest_offer' => 'int', 'display_domain_latest_offer' => 'int',
+            'display_domain_renewal_decision' => 'int',
             'display_ssl_owner' => 'int', 'display_ssl_provider' => 'int', 'display_ssl_account' => 'int',
             'display_ssl_domain' => 'int', 'display_ssl_type' => 'int', 'display_ssl_expiry_date' => 'int',
+            'display_ssl_order_expiry_date' => 'int',
             'display_ssl_ip' => 'int', 'display_ssl_category' => 'int', 'display_ssl_fee' => 'int',
             'display_hosting_owner' => 'int', 'display_hosting_provider' => 'int', 'display_hosting_account' => 'int',
             'display_hosting_type' => 'int', 'display_hosting_expiry_date' => 'int', 'display_hosting_ip' => 'int',
@@ -312,6 +329,7 @@ class ChangeHistory
         'host_acct' => array('id', 'update_time'),
         'owner' => array('id', 'update_time'),
         'category' => array('id', 'update_time'),
+        'market' => array('id', 'update_time'),
         // Counted from dns1 to dns10 whenever a profile is saved
         'dns' => array('id', 'number_of_servers', 'update_time'),
         'ip' => array('id', 'update_time'),
@@ -328,8 +346,9 @@ class ChangeHistory
         // db_version is recorded only by Upgrade::database()'s derived field, and the rest is bookkeeping and the
         // Dashboard suggestions' one-time flags
         'setting' => array('id', 'db_version', 'upgrade_available', 'latest_version', 'latest_version_checked',
-            'cron_last_run', 'refresh_suggestion', 'ssl_find_suggestion', 'mfa_key_suggestion', 'dynadot_secret_suggestion',
-            'current_key_fingerprint', 'key_history', 'insert_time', 'update_time'),
+            'cron_last_run', 'cron_raise_paused_until', 'refresh_suggestion', 'ssl_find_suggestion', 'mfa_key_suggestion', 'dynadot_secret_suggestion',
+            'current_key_fingerprint', 'key_history', 'sign_in_limit_key', 'notify_fanout_batch', 'notify_housekeeping_batch',
+            'notify_stuck_history_id', 'notify_stuck_attempts', 'notify_run_count', 'insert_time', 'update_time'),
         // The stored discovery document and keys and their bookkeeping, and the counters a save raises (see Sso)
         'sso' => array('id', 'discovery', 'jwks', 'cache_time', 'cache_attempt_time', 'cache_version', 'revision',
             'registration', 'update_time'),
@@ -339,10 +358,12 @@ class ChangeHistory
             'two_factor_last_step', 'two_factor_failures', 'two_factor_locked_until', 'two_factor_stamp',
             'two_factor_codes_confirmed', 'two_factor_enabled_time', 'update_time', 'identity_key', 'sso_ever_linked',
             'ever_signed_in', 'password_proven', 'sso_link_code_hash', 'sso_link_code_until'),
-        'user_set' => array('id', 'update_time'),
-        // A task's run bookkeeping, and the name, slug, and description DomainMOD sets itself
+        // The day a user's expiry email was last sent for, which the Task Scheduler writes as it runs
+        'user_set' => array('id', 'expiration_email_day', 'update_time'),
+        // A task's run bookkeeping and results, and the name, slug, and description DomainMOD sets itself
         'task' => array('id', 'name', 'slug', 'description', 'last_run', 'last_duration', 'next_run', 'sort_order',
-            'is_running', 'insert_time', 'update_time'));
+            'is_running', 'last_result', 'last_error', 'failures', 'failing_since', 'last_success', 'scheduled_for', 'retries',
+            'attempt', 'attempt_started', 'insert_time', 'update_time'));
 
     // Column names that must never be compared or recorded with their values, whatever list they turn up in (a unit test
     // checks FIELDS, SNAPSHOT_FACTS, and EXTRA_FIELDS against it)
@@ -355,7 +376,7 @@ class ChangeHistory
     const FOLLOWS_ACCOUNT = array('domain' => array('owner_id', 'registrar_id'), 'ssl' => array('owner_id', 'ssl_provider_id'),
         'hosting' => array('owner_id', 'hosting_id'), 'watch' => array(), 'subdomain' => array(), 'registrar' => array(),
         'reg_acct' => array(), 'ssl_prov' => array(), 'ssl_acct' => array(), 'host_prov' => array(), 'host_acct' => array(),
-        'owner' => array(), 'category' => array(), 'dns' => array(), 'ip' => array(), 'dom_fee' => array(), 'ssl_fee' => array(),
+        'owner' => array(), 'category' => array(), 'market' => array(), 'dns' => array(), 'ip' => array(), 'dom_fee' => array(), 'ssl_fee' => array(),
         'host_fee' => array(), 'ssl_type' => array(), 'host_type' => array(), 'dom_field' => array(), 'ssl_field' => array(),
         'host_field' => array(), 'segment' => array(), 'setting' => array(), 'sso' => array(), 'user' => array(), 'user_set' => array(),
         'task' => array(), 'system' => array());
@@ -380,6 +401,7 @@ class ChangeHistory
         'host_acct' => array('creation_type_id', 'created_by', 'insert_time'),
         'owner' => array('creation_type_id', 'created_by', 'insert_time'),
         'category' => array('creation_type_id', 'created_by', 'insert_time'),
+        'market' => array('creation_type_id', 'created_by', 'insert_time'),
         'dns' => array('creation_type_id', 'created_by', 'insert_time'),
         'ip' => array('creation_type_id', 'created_by', 'insert_time'),
         'dom_fee' => array('insert_time'),
@@ -402,7 +424,15 @@ class ChangeHistory
     // deleted fee cleared to "No fee", see FeeAssign::recordCleared(), db_version is Upgrade::database()'s, and domains is
     // a segment's domain list)
     const EXTRA_FIELDS = array('dns_servers', 'transfer_lock', 'registry_problem', 'epp_status', 'live_ns', 'live_ips',
-        'issuer', 'stage', 'registrar', 'statuses', 'moved_domain_id', 'services', 'fee_id', 'db_version', 'domains');
+        'issuer', 'stage', 'registrar', 'statuses', 'moved_domain_id', 'services', 'fee_id', 'db_version', 'domains',
+        'redirect_state', 'redirect_found_http', 'redirect_found_https', 'listings', 'offers');
+
+    /*
+     * The fields stored as plain ASCII rather than HTML-escaped text (from 5.01.0, a domain's Redirects To and the
+     * addresses its redirect check found, see RedirectCheck), shown and exported exactly as stored, never decoded, so an
+     * address holding &amp; keeps it. The table search matches them against the term as typed.
+     */
+    const RAW_FIELDS = array('redirect_url', 'redirect_found_http', 'redirect_found_https');
 
     /*
      * The events (ChangeHistoryOperation::event()): changes with no old and new value to compare, each on its own field.
@@ -411,7 +441,7 @@ class ChangeHistory
      */
     const EVENT_FIELDS = array(
         'user' => array('password_changed', 'two_factor', 'authenticator_replaced', 'recovery_codes', 'devices_forgotten',
-            'sso_linked', 'sso_unlinked', 'sso_link_code'),
+            'sso_linked', 'sso_unlinked', 'sso_link_code', 'sign_in_unlocked', 'calendar_feed'),
         'system' => array('clear_log', 'clear_queues', 'clear_processing', 'backup_made', 'history_clear',
             'history_clear_done', 'credentials_encrypted', 'key_used_again', 'encryption_stopped'));
 
@@ -463,7 +493,34 @@ class ChangeHistory
             'ssl_cert_field_data', 'ssl_cert_fields', 'ssl_cert_status', 'ssl_cert_types', 'ssl_certs', 'ssl_fees',
             'ssl_find_status', 'ssl_find_subdomain_status', 'ssl_providers', 'ssl_queue', 'ssl_queue_history', 'ssl_refresh_status',
             'sso_providers', 'subdomain_hosting_services', 'subdomains', 'timezones', 'user_identities', 'user_recovery_codes',
+            'user_remembered_devices', 'user_settings', 'users', 'watch_domains'),
+        // 5.01.0: domain_redirect_check, each redirect domain's latest redirect check (RedirectCheck), sign_in_log, the
+        // Sign-in Log (SignInLog), marketplaces and domain_listings, the Marketplaces list and each domain's listings
+        // (DomainInvesting), domain_offers, the offers log (DomainOffers), and domain_transactions, Profit and Loss's ledger
+        // (DomainLedger). sign_in_limits and calendar_feeds are runtime tables, backed up empty (see RUNTIME_TABLES).
+        '5.01.0' => array('api_registrars', 'categories', 'change_history', 'change_operations', 'creation_types',
+            'currencies', 'currency_conversions', 'custom_field_types', 'dns', 'domain_dns_check',
+            'domain_field_data', 'domain_fields', 'domain_hosting_services',
+            'domain_listings', 'domain_offers', 'domain_queue', 'domain_queue_history', 'domain_queue_list', 'domain_queue_list_history',
+            'domain_queue_temp', 'domain_redirect_check', 'domain_refresh_status', 'domain_transactions',
+            'domains', 'dw_servers', 'fees', 'goal_activity', 'hosting', 'hosting_fees', 'hosting_provider_accounts',
+            'hosting_service_field_data', 'hosting_service_fields', 'hosting_services', 'hosting_types', 'ip_addresses',
+            'languages', 'log', 'marketplaces', 'owners',
+            'registrar_accounts', 'registrars', 'scheduler', 'segment_data', 'segments', 'settings', 'sign_in_log', 'ssl_accounts',
+            'ssl_cert_field_data', 'ssl_cert_fields', 'ssl_cert_status', 'ssl_cert_types', 'ssl_certs', 'ssl_fees',
+            'ssl_find_status', 'ssl_find_subdomain_status', 'ssl_providers', 'ssl_queue', 'ssl_queue_history', 'ssl_refresh_status',
+            'sso_providers', 'subdomain_hosting_services', 'subdomains', 'timezones', 'user_identities', 'user_recovery_codes',
             'user_remembered_devices', 'user_settings', 'users', 'watch_domains'));
+
+    /*
+     * Tables that hold only short-lived state, backed up with their structure but none of their rows (the backup's
+     * no-data setting), left out of BACKUP_TABLES and the restore's completeness check, and emptied by every restore:
+     * the sign-in limits (SignInLimit), the calendar feeds (CalendarFeed), so no feed reset or turned off after a
+     * backup can work again, and from 5.01.0 the notification tables (Notify), so a restore removes every channel, and
+     * For Sale publishing's settings (ForSalePublish), so no restore brings back another server's sign-in details
+     */
+    const RUNTIME_TABLES = array('sign_in_limits', 'calendar_feeds', 'notification_channels', 'notification_outbox',
+        'notification_deliveries', 'notification_tests', 'notification_slow_ops', 'for_sale_publish');
 
     // Whether the history is on, by connection, worked out once per request (see isAvailable())
     protected static $available = array();
@@ -570,6 +627,39 @@ class ChangeHistory
         // From the 5.0.0 update, a domain's hosting services are link rows (DomainHostingLinks), recorded as 'services'
         // by the code that writes them (ChangeHistoryOperation::recordServices()), and domains.service_id is gone
         if ($type === 'domain' && DomainHostingLinks::isAvailable()) unset($fields['service_id']);
+        // A domain's Redirects To and Redirect Type, System Settings' Domain Health switches, and the Health column's
+        // Display Setting come with the 5.01.0 update's columns (DomainHealth), each recorded only while they're there
+        if (in_array($type, array('domain', 'setting', 'user_set'), true) && !DomainHealth::isAvailable()) {
+            unset($fields['redirect_url'], $fields['redirect_type'], $fields['health_checks'], $fields['display_domain_health']);
+        }
+        // A certificate's Order Expiry Date and its column's Display Setting come with the 5.01.0 update's columns
+        // (SslOrderDate), each recorded only while they're there
+        if (in_array($type, array('ssl', 'user_set'), true) && !SslOrderDate::isAvailable()) {
+            unset($fields['order_expiry_date'], $fields['display_ssl_order_expiry_date']);
+        }
+        // A domain's for-sale details, the For Sale List's text, and the four for-sale columns' Display Settings come with
+        // the 5.01.0 update's domain investing columns (DomainInvesting), each recorded only while they're there
+        if (in_array($type, array('domain', 'setting', 'user_set'), true) && !DomainInvesting::isAvailable()) {
+            unset($fields['for_sale'], $fields['asking_price'], $fields['min_offer'], $fields['sale_currency_id'],
+                $fields['for_sale_date'], $fields['for_sale_title'], $fields['for_sale_intro'], $fields['for_sale_contact'],
+                $fields['for_sale_language'], $fields['display_domain_for_sale'], $fields['display_domain_asking_price'],
+                $fields['display_domain_min_offer'], $fields['display_domain_listed_on']);
+        }
+        // A domain's Status Date comes with Profit and Loss's two status columns, recorded whenever they're there (the
+        // same check as the status writes, DomainLedger::statusColumnsAvailable()), and System Settings' "Record
+        // Renewals" default with the ledger itself (DomainLedger::isAvailable())
+        if ($type === 'domain' && !DomainLedger::statusColumnsAvailable()) unset($fields['status_date']);
+        if ($type === 'setting' && !DomainLedger::isAvailable()) unset($fields['record_renewals']);
+        // The offers log's three Display Settings come with it (DomainOffers)
+        if ($type === 'user_set' && !DomainOffers::isAvailable()) {
+            unset($fields['display_domain_offers'], $fields['display_domain_highest_offer'], $fields['display_domain_latest_offer']);
+        }
+        // A domain's renewal decision and the Renewal Decision column's Display Setting come with Renew or Drop's columns
+        // (DomainInvesting's 'decision' part, see RenewalDecision)
+        if (in_array($type, array('domain', 'user_set'), true) && !RenewalDecision::isAvailable()) {
+            unset($fields['renewal_decision'], $fields['renewal_decision_expiry'], $fields['renewal_decision_date'],
+                $fields['display_domain_renewal_decision']);
+        }
         // A certificate's subdomain comes with the 5.0.0 update's subdomains (Subdomains)
         if ($type === 'ssl' && !Subdomains::isAvailable()) unset($fields['subdomain_id']);
         // A user's Password Sign-In and Single Sign-On, and System Settings' Password Sign-In, come with the 5.0.0
@@ -1093,6 +1183,7 @@ class ChangeHistory
                 `source` VARCHAR(20) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
                 `user_id` INT(10) UNSIGNED NOT NULL DEFAULT '0',
                 `changed_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
+                `notified_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
                 PRIMARY KEY  (`id`),
                 UNIQUE KEY `operation_item` (`operation_id`, `item_type`, `item_id`, `field`, `change_type`),
                 KEY `item` (`item_type`, `item_id`, `id`),
@@ -1100,7 +1191,8 @@ class ChangeHistory
                 KEY `changed_time` (`changed_time`, `id`),
                 KEY `source` (`source`, `changed_time`),
                 KEY `user_id` (`user_id`, `changed_time`),
-                KEY `field` (`field`, `changed_time`)
+                KEY `field` (`field`, `changed_time`),
+                KEY `notified_time` (`notified_time`, `id`)
             ) ENGINE=InnoDB  DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci AUTO_INCREMENT=1");
     }
 

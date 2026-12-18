@@ -187,6 +187,130 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && ($_POST['history_form'] ?? '') === '
 }
 
 /*
+ * How long the Sign-in Log is kept (DomainMOD\SignInLog), saved by its own form in the same shape as the Change History
+ * setting's, once the database update has added the log, and never on the demo, which keeps no log
+ */
+$sign_in_log_available = DomainMOD\SignInLog::isAvailable($pdo) && DEMO_INSTALLATION != true;
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && ($_POST['sign_in_log_form'] ?? '') === '1') {
+
+    $new_sign_in_log_days = filter_var($_POST['new_sign_in_log_days'] ?? '', FILTER_VALIDATE_INT);
+
+    // The administrator and read-only flags as the database has them now, read with the user's row locked in the same
+    // transaction as the save, since a shorter setting lets the next System Cleanup remove entries for good
+    $sign_in_log_saved = false;
+    if ($sign_in_log_available && in_array($new_sign_in_log_days, DomainMOD\SignInLog::RETENTION_CHOICES, true)) {
+
+        $pdo->beginTransaction();
+        try {
+            // One administration action, recorded in the Change History (administrators only)
+            $sign_in_log_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_ADMIN, $_SESSION['s_user_id']);
+            // The settings row lock first, before the user's row, the order every settings write takes (see
+            // DomainMOD\KeyState)
+            DomainMOD\KeyState::lock($pdo);
+            $stmt = $pdo->prepare("
+                SELECT admin, read_only
+                FROM users
+                WHERE id = :user_id
+                  AND active = '1'
+                FOR UPDATE");
+            $stmt->bindValue('user_id', (int) $_SESSION['s_user_id'], PDO::PARAM_INT);
+            $stmt->execute();
+            $sign_in_log_user = $stmt->fetch();
+            $stmt->closeCursor();
+            if ($sign_in_log_user && (int) $sign_in_log_user->admin === 1 && (int) $sign_in_log_user->read_only === 0) {
+                $sign_in_log_before = $sign_in_log_op->capture('setting', $pdo->query("SELECT id FROM settings FOR UPDATE")->fetchAll(PDO::FETCH_COLUMN), array('sign_in_log_days'));
+                $stmt = $pdo->prepare("
+                    UPDATE settings
+                    SET sign_in_log_days = :sign_in_log_days,
+                        update_time = :update_time");
+                $stmt->bindValue('sign_in_log_days', $new_sign_in_log_days, PDO::PARAM_INT);
+                $stmt->bindValue('update_time', $time->stamp(), PDO::PARAM_STR);
+                $stmt->execute();
+                $sign_in_log_op->compare($sign_in_log_before);
+                $sign_in_log_saved = true;
+            }
+            $sign_in_log_op->finish();
+            $pdo->commit();
+        } catch (Exception $e) {
+            if ($pdo->inTransaction()) $pdo->rollback();
+            throw $e;
+        }
+
+    }
+
+    if ($sign_in_log_saved) {
+        $_SESSION['s_message_success'] .= _('The Sign-In Log setting was updated.') . '<BR>';
+    } else {
+        $_SESSION['s_message_danger'] .= _('You are not authorized to perform that action.') . '<BR>';
+    }
+
+    header("Location: index.php");
+    exit;
+
+}
+
+/*
+ * The Domain Health checks that count (DomainMOD\DomainHealth), saved by their own form as one setting, once the 5.01.0
+ * database update has added it. An empty submission means every check off, never the defaults. Saved the same way as
+ * the Watch List switch below, with the user's row rechecked under its lock, and recorded in the Change History.
+ */
+$health_available = DomainMOD\DomainHealth::isAvailable($pdo) && DEMO_INSTALLATION == false;
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && ($_POST['health_form'] ?? '') === '1') {
+
+    $new_health_checks = array();
+    foreach (DomainMOD\DomainHealth::CHECKS as $health_check) {
+        if ((int) ($_POST['new_health_' . $health_check] ?? 0) === 1) $new_health_checks[] = $health_check;
+    }
+    $health_saved = false;
+    if ($health_available) {
+
+        $pdo->beginTransaction();
+        try {
+            $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_ADMIN, $_SESSION['s_user_id']);
+            DomainMOD\KeyState::lock($pdo);
+            $stmt = $pdo->prepare("
+                SELECT admin, read_only
+                FROM users
+                WHERE id = :user_id
+                  AND active = '1'
+                FOR UPDATE");
+            $stmt->bindValue('user_id', (int) $_SESSION['s_user_id'], PDO::PARAM_INT);
+            $stmt->execute();
+            $health_user = $stmt->fetch();
+            $stmt->closeCursor();
+            if ($health_user && (int) $health_user->admin === 1 && (int) $health_user->read_only === 0) {
+                $history_before = $history_op->capture('setting', $pdo->query("SELECT id FROM settings FOR UPDATE")->fetchAll(PDO::FETCH_COLUMN), array('health_checks'));
+                $stmt = $pdo->prepare("
+                    UPDATE settings
+                    SET health_checks = :health_checks,
+                        update_time = :update_time");
+                $stmt->bindValue('health_checks', implode(',', $new_health_checks), PDO::PARAM_STR);
+                $stmt->bindValue('update_time', $time->stamp(), PDO::PARAM_STR);
+                $stmt->execute();
+                $history_op->compare($history_before);
+                $health_saved = true;
+            }
+            $history_op->finish();
+            $pdo->commit();
+        } catch (Exception $e) {
+            if ($pdo->inTransaction()) $pdo->rollback();
+            throw $e;
+        }
+
+    }
+
+    if ($health_saved) {
+        $_SESSION['s_message_success'] .= _('The Domain Health settings were updated.') . '<BR>';
+    } else {
+        $_SESSION['s_message_danger'] .= _('You are not authorized to perform that action.') . '<BR>';
+    }
+
+    header("Location: index.php");
+    exit;
+
+}
+
+/*
  * "Use the Watch List", saved by its own form, once the database update has added the Watch List
  * (WatchList::isAvailable()). Off hides the Watch List and stops its checks, and keeps its entries (see
  * WatchList::isEnabled()). The administrator and read-only flags are read as the database has them now, with the user's
@@ -249,6 +373,60 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && ($_POST['watch_form'] ?? '') === '1'
 
 }
 
+/*
+ * Whether users can have calendar feeds (see DomainMOD\CalendarFeed), saved by its own form, only once the database has
+ * the feature, and never on the demo. One transaction starts the Change History, locks the settings row and the
+ * provider's row, and goes ahead only when the acting administrator still passes every check, as the Password Sign-In
+ * setting's save does. Turning feeds off deletes every feed in the same transaction, with one event for each owner, so
+ * turning them back on never brings an old address back.
+ */
+$calendar_available = DomainMOD\CalendarFeed::isAvailable($pdo) && DEMO_INSTALLATION == false;
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && ($_POST['calendar_form'] ?? '') === '1') {
+
+    if (!$calendar_available) {
+
+        $_SESSION['s_message_danger'] .= _('You are not authorized to perform that action.') . '<BR>';
+
+    } else {
+
+        $new_allow_calendar_feeds = (int) ($_POST['new_allow_calendar_feeds'] ?? 0) === 1 ? 1 : 0;
+        $pdo->beginTransaction();
+        try {
+            $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_ADMIN, $_SESSION['s_user_id']);
+            list($calendar_settings, $calendar_provider) = DomainMOD\Sso::lockForAdmin($pdo);
+            if (DomainMOD\Sso::actorProblem($pdo, $_SESSION, $calendar_settings, $calendar_provider) !== '') {
+                $pdo->rollBack();
+                $_SESSION['s_message_danger'] .= DomainMOD\LastAdministrator::actorMessage() . '<BR>';
+            } else {
+                $history_before = $history_op->capture('setting', array((int) $calendar_settings['id']), array('allow_calendar_feeds'));
+                $stmt = $pdo->prepare("
+                    UPDATE settings
+                    SET allow_calendar_feeds = :allow_calendar_feeds,
+                        update_time = :update_time");
+                $stmt->bindValue('allow_calendar_feeds', $new_allow_calendar_feeds, PDO::PARAM_INT);
+                $stmt->bindValue('update_time', $time->stamp(), PDO::PARAM_STR);
+                $stmt->execute();
+                $history_op->compare($history_before);
+                $calendar_deleted = $new_allow_calendar_feeds === 0 ? DomainMOD\CalendarFeed::deleteAll($pdo, $history_op) : 0;
+                $history_op->finish();
+                $pdo->commit();
+                $_SESSION['s_message_success'] .= _('The Calendar Feeds setting was updated.') . '<BR>';
+                if ($calendar_deleted > 0) {
+                    $_SESSION['s_message_success'] .= sprintf(ngettext('%s calendar feed was turned off.', '%s calendar feeds were turned off.', $calendar_deleted), number_format($calendar_deleted)) . '<BR>';
+                }
+            }
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+
+    }
+
+    header("Location: index.php");
+    exit;
+
+}
+
 $new_full_url = isset($_POST['new_full_url']) ? $sanitize->text($_POST['new_full_url']) : '';
 $new_email_address = isset($_POST['new_email_address']) ? $sanitize->text($_POST['new_email_address']) : '';
 $new_expiration_days = (int) ($_POST['new_expiration_days'] ?? 0);
@@ -259,6 +437,9 @@ $new_smtp_server = isset($_POST['new_smtp_server']) ? $sanitize->text($_POST['ne
 // TLS, SSL, or none (empty), for a server such as a local relay that has no encryption.
 $new_smtp_protocol = in_array($_POST['new_smtp_protocol'] ?? '', array('tls', 'ssl', ''), true) ? ($_POST['new_smtp_protocol'] ?? '') : 'tls';
 $new_smtp_port = (int) ($_POST['new_smtp_port'] ?? 0);
+// The port as typed, checked as text (so 587.5 isn't read as 587), and shown again as typed after a failed save
+$new_smtp_port_text = is_scalar($_POST['new_smtp_port'] ?? null) ? (string) $_POST['new_smtp_port'] : '';
+$new_smtp_server_text = is_string($_POST['new_smtp_server'] ?? null) ? $_POST['new_smtp_server'] : '';
 $new_smtp_email_address = isset($_POST['new_smtp_email_address']) ? $sanitize->text($_POST['new_smtp_email_address']) : '';
 $new_smtp_username = isset($_POST['new_smtp_username']) ? $sanitize->text($_POST['new_smtp_username']) : '';
 $new_smtp_password = isset($_POST['new_smtp_password']) ? $sanitize->text($_POST['new_smtp_password']) : '';
@@ -267,11 +448,119 @@ $new_smtp_password = isset($_POST['new_smtp_password']) ? $sanitize->text($_POST
 $new_smtp_password_remove = (int) ($_POST['new_smtp_password_remove'] ?? 0) === 1 && $new_smtp_password === '';
 $new_debug_mode = (int) ($_POST['new_debug_mode'] ?? 0);
 $new_local_php_log = (int) ($_POST['new_local_php_log'] ?? 0);
+// Profit and Loss's "Tick 'Record Renewals' by Default" (see DomainMOD\DomainLedger), shown only while the ledger is
+// there, and saved only from a form that showed it (it sends new_record_renewals_shown), so a form drawn without it
+// never turns it off
+$record_renewals_available = DomainMOD\DomainLedger::isAvailable($pdo);
+$record_renewals_saved = $record_renewals_available && (int) ($_POST['new_record_renewals_shown'] ?? 0) === 1;
+// (a form that didn't show it, sent back with an error, shows it as stored, never as unticked)
+$new_record_renewals = $record_renewals_saved ? ((int) ($_POST['new_record_renewals'] ?? 0) === 1 ? 1 : 0)
+    : ($record_renewals_available ? (int) $pdo->query("SELECT record_renewals FROM settings LIMIT 1")->fetchColumn() : 1);
 // A username and password are never sent without encryption, so signing in needs TLS or SSL.
 $smtp_sign_in_unencrypted = $new_smtp_protocol === '' && ($new_smtp_username !== '' || $new_smtp_password !== '');
 
+/*
+ * The SMTP server's checks (see DomainMOD\OutboundGuard), before the save starts, since a lookup can wait on DNS:
+ * - The port's format, on every save: digits only, from 1 to 65535, or blank or 0 for 25. An unchanged port an earlier
+ *   version saved out of range passes on a save where the address and port checks don't run.
+ * - A new or changed server that isn't blank must be a single host (no list, protocol prefix, or port), whether SMTP is
+ *   on or off. Clearing it is always allowed.
+ * - The address and port checks run only when SMTP is on after the save and the server, the port, or the SMTP setting
+ *   itself is changing. A server saved before 5.01.0 as a list (or with a prefix or port) and left unchanged is refused
+ *   with private hosts blocked, and otherwise checked entry by entry, as sending does, so a list that sends today can
+ *   still be saved.
+ */
+$smtp_ok = true;
+$smtp_warning = '';
+if ($_SERVER['REQUEST_METHOD'] == 'POST') {
+
+    $saved_smtp = $pdo->query("
+        SELECT use_smtp, smtp_server, smtp_port
+        FROM settings
+        ORDER BY id
+        LIMIT 1")->fetch();
+    $smtp_server_changed = !$saved_smtp || $new_smtp_server !== (string) $saved_smtp->smtp_server;
+    $smtp_port_changed = !$saved_smtp || $new_smtp_port_text !== (string) $saved_smtp->smtp_port;
+    $use_smtp_changed = !$saved_smtp || $new_use_smtp !== (int) $saved_smtp->use_smtp;
+    // An unchanged server is judged without spaces around it, as sending trims it (a new one is checked as typed)
+    if (!$smtp_server_changed) $new_smtp_server_text = trim($new_smtp_server_text);
+    $smtp_checks_run = $new_use_smtp === 1 && $new_smtp_server_text !== ''
+        && ($smtp_server_changed || $smtp_port_changed || $use_smtp_changed);
+    $smtp_old_form = DomainMOD\Smtp::isOldForm($new_smtp_server_text);
+    $smtp_port = DomainMOD\OutboundGuard::portFromText($new_smtp_port_text, true);
+
+    if (($smtp_port_changed || $smtp_checks_run) && $smtp_port === null) {
+        $form->addFieldError('new_smtp_port', _('Enter a port from 1 to 65535, or leave it blank for port 25.'));
+        $smtp_ok = false;
+    }
+
+    if ($smtp_checks_run && DomainMOD\OutboundGuard::settings()['ranges_error'] !== '') {
+
+        // The guard's configuration comes first, so a problem on this server isn't reported as the field's
+        $_SESSION['s_message_danger'] .= sprintf(_("%s can't check destinations right now because of a problem on this server. See System Information, or PHP's error log, for the reason."), SOFTWARE_TITLE) . '<BR>';
+        $smtp_ok = false;
+
+    } elseif ($new_smtp_server_text !== '' && $smtp_old_form && ($smtp_server_changed || ($smtp_checks_run && DomainMOD\OutboundGuard::blocksPrivate()))) {
+
+        $form->addFieldError('new_smtp_server', _('Enter a single host name or IP address. Use the separate fields for the protocol and port.'));
+        $smtp_ok = false;
+
+    } elseif ($smtp_checks_run && $smtp_old_form) {
+
+        // An unchanged list: saved when at least one entry can be used, as sending skips the others
+        $smtp_usable = false;
+        foreach (DomainMOD\Smtp::entries($new_smtp_server_text, $new_smtp_port_text) as $smtp_entry) {
+            if (!$smtp_entry['valid']) continue;
+            // An entry that takes the port field's port, when that isn't valid, is checked on its host alone, so only the
+            // port's own error shows for it
+            $smtp_entry_port = ($smtp_entry['port'] >= 1 && $smtp_entry['port'] <= 65535) ? $smtp_entry['port']
+                : DomainMOD\OutboundGuard::hostOnlyPort($smtp_entry['host'], DomainMOD\OutboundGuard::ADMIN_SMTP);
+            $smtp_destination = DomainMOD\OutboundGuard::check($smtp_entry['host'], $smtp_entry_port, DomainMOD\OutboundGuard::ADMIN_SMTP);
+            $smtp_unresolved = in_array($smtp_destination->reason, array('no_dns', 'timeout'), true);
+            if ($smtp_destination->allowed || $smtp_unresolved) $smtp_usable = true;
+            if ($smtp_unresolved) $smtp_warning = sprintf(_("%s couldn't look up this host name. The setting was saved, but check the host name before it's used."), SOFTWARE_TITLE);
+        }
+        if (!$smtp_usable) {
+            $form->addFieldError('new_smtp_server', _("This destination isn't allowed. Enter a different host name or IP address."));
+            $smtp_ok = false;
+        }
+
+    } elseif ($smtp_checks_run) {
+
+        // Checked even when the port isn't valid (on the host alone), so a refused address shows beside the port's error
+        $smtp_check = DomainMOD\OutboundGuard::saveCheck($new_smtp_server_text, $smtp_port, DomainMOD\OutboundGuard::ADMIN_SMTP, 255);
+        if ($smtp_check['host_error'] !== '') $form->addFieldError('new_smtp_server', $smtp_check['host_error']);
+        if ($smtp_check['port_error'] !== '') $form->addFieldError('new_smtp_port', $smtp_check['port_error']);
+        if ($smtp_check['page_error'] !== '') $_SESSION['s_message_danger'] .= $smtp_check['page_error'] . '<BR>';
+        $smtp_ok = $smtp_ok && $smtp_check['host_error'] === '' && $smtp_check['port_error'] === '' && $smtp_check['page_error'] === '';
+        // The host as it was checked (lowercase ASCII, any trailing dot kept), which has no character to escape
+        if ($smtp_ok) $new_smtp_server = $smtp_check['host'];
+        $smtp_warning = $smtp_check['warning'];
+
+    } elseif ($new_smtp_server_text !== '' && $smtp_server_changed && !$smtp_old_form) {
+
+        // Saved in the same normalized form the checks store, held to the column's length
+        list($smtp_host_problem, $smtp_host) = DomainMOD\OutboundGuard::normalizeHost($new_smtp_server_text, true);
+        if ($smtp_host_problem !== '') {
+            // not a host name or IP address at all (such as one with a path in it), which couldn't be turned on later
+            $form->addFieldError('new_smtp_server', _('Enter a single host name or IP address. Use the separate fields for the protocol and port.'));
+            $smtp_ok = false;
+        } elseif (strlen($smtp_host) > 255) {
+            $smtp_host_max = 255;
+            // TRANSLATORS: %d is a number of characters
+            $form->addFieldError('new_smtp_server', sprintf(ngettext('Enter a host name of at most %d character.', 'Enter a host name of at most %d characters.', $smtp_host_max),
+                $smtp_host_max));
+            $smtp_ok = false;
+        } else {
+            $new_smtp_server = $smtp_host;
+        }
+
+    }
+
+}
+
 if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_email_address != '' && $new_full_url != '' && $new_expiration_days !== 0 &&
-    !$smtp_sign_in_unencrypted) {
+    !$smtp_sign_in_unencrypted && $smtp_ok) {
 
     // An empty SMTP Password field keeps the saved password, so the column is only set when one is typed or its
     // Remove box is ticked
@@ -290,9 +579,9 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_email_address != '' && $new_ful
             $smtp_password_to_store = $credential_writer->store('settings', 'smtp_password', $credential_writer->state['id'], $smtp_password_to_store);
         }
         $history_before = $history_op->capture('setting', $pdo->query("SELECT id FROM settings FOR UPDATE")->fetchAll(PDO::FETCH_COLUMN),
-            array('full_url', 'email_address', 'use_smtp', 'smtp_server', 'smtp_protocol', 'smtp_port', 'smtp_email_address',
+            array_merge(array('full_url', 'email_address', 'use_smtp', 'smtp_server', 'smtp_protocol', 'smtp_port', 'smtp_email_address',
                 'smtp_username', 'smtp_password', 'expiration_days', 'email_signature', 'currency_converter', 'debug_mode',
-                'local_php_log'));
+                'local_php_log'), $record_renewals_saved ? array('record_renewals') : array()));
 
         $stmt = $pdo->prepare("
             UPDATE settings
@@ -310,7 +599,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_email_address != '' && $new_ful
                 currency_converter = :new_currency_converter,
                 debug_mode = :new_debug_mode,
                 local_php_log = :new_local_php_log,
-                update_time = :timestamp");
+                " . ($record_renewals_saved ? "record_renewals = :new_record_renewals,
+                " : "") . "update_time = :timestamp");
         $stmt->bindValue('new_full_url', $new_full_url, PDO::PARAM_STR);
         $stmt->bindValue('new_email_address', $new_email_address, PDO::PARAM_STR);
         $stmt->bindValue('new_use_smtp', $new_use_smtp, PDO::PARAM_INT);
@@ -325,6 +615,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_email_address != '' && $new_ful
         $stmt->bindValue('new_currency_converter', $new_currency_converter, PDO::PARAM_STR);
         $stmt->bindValue('new_debug_mode', $new_debug_mode, PDO::PARAM_INT);
         $stmt->bindValue('new_local_php_log', $new_local_php_log, PDO::PARAM_INT);
+        if ($record_renewals_saved) $stmt->bindValue('new_record_renewals', $new_record_renewals, PDO::PARAM_INT);
         $timestamp = $time->stamp();
         $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
         $stmt->execute();
@@ -360,6 +651,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_email_address != '' && $new_ful
     $_SESSION['s_system_local_php_log'] = $new_local_php_log;
 
     $_SESSION['s_message_success'] .= _('The System Settings were updated.') . '<BR>';
+    if ($smtp_warning !== '') $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . $smtp_warning . '<BR>';
 
     header("Location: index.php");
     exit;
@@ -375,6 +667,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_email_address != '' && $new_ful
         // A typed password isn't put back in the field, so it has to be typed again
         if ($new_smtp_password !== '' && !$smtp_sign_in_unencrypted) $form->addFieldError('new_smtp_password', _('Enter the new value again'));
         if ($new_smtp_password !== '' && $smtp_sign_in_unencrypted) $form->addFieldError('new_smtp_password', _('Choose TLS or SSL and enter the new value again, or leave it blank.'));
+        // The port is shown again as typed (the field escapes it)
+        $new_smtp_port = $new_smtp_port_text;
 
     } else {
 
@@ -402,6 +696,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_email_address != '' && $new_ful
             $new_currency_converter = $result->currency_converter;
             $new_debug_mode = $result->debug_mode;
             $new_local_php_log = $result->local_php_log;
+            $new_record_renewals = $record_renewals_available ? (int) $pdo->query("SELECT record_renewals FROM settings LIMIT 1")->fetchColumn() : 1;
 
         }
 
@@ -454,6 +749,12 @@ echo $form->showSwitch(_('Local PHP Log') . '',
     _('This allows you to log PHP errors in a local file called domainmod.log, instead of recording them in the main PHP log.') . '<BR>' .
     '<strong>' . _('Warning') . ':</strong> ' . sprintf(_("Only enable this feature temporarily for troubleshooting, and if you're asked to by %s support."), SOFTWARE_TITLE) .
     ' ' . sprintf(_('Leaving it enabled all the time will cause logged errors to be visible to everyone who knows the URL to your %s installation, which could allow them to compromise your system.'), SOFTWARE_TITLE), 'new_local_php_log', $new_local_php_log, '<div class="mb-3">', '</div>');
+
+// Profit and Loss: whether the Bulk Updater's "Record These Renewals in Profit and Loss" tick box starts ticked
+if ($record_renewals_available) {
+    echo $form->showSwitch(_("Tick 'Record Renewals' by Default"), _("Whether the Bulk Updater's Renew Domains actions start with 'Record These Renewals in Profit and Loss' ticked."), 'new_record_renewals', $new_record_renewals, '<div class="mb-3">', '</div>');
+    echo $form->showInputHidden('new_record_renewals_shown', '1');
+}
 
 // The SMTP settings in their own card, always open, with the switch that turns them on first
 ob_start();
@@ -531,6 +832,37 @@ if ($history_available) {
 
 }
 
+// How long the Sign-in Log is kept (see above)
+if ($sign_in_log_available) {
+
+    $sign_in_log_days = DomainMOD\SignInLog::retentionDays($pdo);
+    ob_start();
+    echo $form->showInputHidden('sign_in_log_form', '1');
+    echo $form->showDropdownTop('new_sign_in_log_days', _('Keep the sign-in log for'), _('Older entries are removed by the daily System Cleanup task.'), '', '<div class="domainmod-span-all mb-3">');
+    foreach (DomainMOD\SignInLog::RETENTION_CHOICES as $retention_days) {
+        echo $form->showDropdownOption($retention_days, DomainMOD\SignInLog::retentionLabel($retention_days), $sign_in_log_days);
+    }
+    echo $form->showDropdownBottom('</div>');
+    echo '<div class="mt-5">' . $form->showFormTop('') . $layout->formSection(_('Sign-In Log'), 'sign-in-log', ob_get_clean())
+        . $form->showSubmitButton(_('Update Sign-In Log Setting'), '', '') . $form->showFormBottom('') . '</div>';
+
+}
+
+// The Domain Health checks that count (see above)
+if ($health_available) {
+
+    ob_start();
+    echo $form->showInputHidden('health_form', '1');
+    echo '<p class="domainmod-span-all">' . _("Choose which checks count toward each domain's health on the Domains list, the domain's page, and the Dashboard. A check that's turned off doesn't count toward any domain's health.") . '</p>';
+    $health_enabled = DomainMOD\DomainHealth::enabledChecks($pdo, true);
+    foreach (DomainMOD\DomainHealth::checkNames() as $health_check => $health_name) {
+        echo $form->showSwitch($health_name, '', 'new_health_' . $health_check, in_array($health_check, $health_enabled, true) ? 1 : 0, '<div class="domainmod-span-all mb-3">', '</div>');
+    }
+    echo '<div class="mt-5">' . $form->showFormTop('') . $layout->formSection(_('Domain Health'), 'domain-health', ob_get_clean())
+        . $form->showSubmitButton(_('Update Domain Health Settings'), '', '') . $form->showFormBottom('') . '</div>';
+
+}
+
 // Whether the Watch List is in use (see above)
 if ($watch_available) {
 
@@ -539,6 +871,17 @@ if ($watch_available) {
     echo $form->showSwitch(_('Use the Watch List'), _('Turn this off to hide the Watch List from every user and stop its checks. Your watched domains are kept, so turning it back on brings everything back.'), 'new_use_watch_list', DomainMOD\WatchList::isEnabled() ? 1 : 0, '<div class="domainmod-span-all mb-3">', '</div>');
     echo '<div class="mt-5">' . $form->showFormTop('') . $layout->formSection(_('Watch List'), 'watch-list', ob_get_clean())
         . $form->showSubmitButton(_('Update Watch List Setting'), '', '') . $form->showFormBottom('') . '</div>';
+
+}
+
+// Whether users can have calendar feeds (see above)
+if ($calendar_available) {
+
+    ob_start();
+    echo $form->showInputHidden('calendar_form', '1');
+    echo $form->showSwitch(_('Allow calendar feeds'), _("Let each user subscribe to renewal dates from their calendar app with a private address. Anyone with a user's address can read their renewals, and calendar services keep a copy. Turning this off turns every user's feed off, and their addresses stop working for good: after it's turned on again, each user has to turn their feed on again to get a new address."), 'new_allow_calendar_feeds', DomainMOD\CalendarFeed::isAllowed($pdo) ? 1 : 0, '<div class="domainmod-span-all mb-3">', '</div>');
+    echo '<div class="mt-5">' . $form->showFormTop('') . $layout->formSection(_('Calendar Feeds'), 'calendar-feeds', ob_get_clean())
+        . $form->showSubmitButton(_('Update Calendar Feeds Setting'), '', '') . $form->showFormBottom('') . '</div>';
 
 }
 ?>

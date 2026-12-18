@@ -344,7 +344,7 @@ if ($submission_failed != 1) {
     // that the lists its counts link to also show the items it leaves out
     if ($report_section != 'hosting' && DomainMOD\CostReport::hasShares($cost_grouping)) {
         echo '<p class="domainmod-intro">' . _('Counts and costs include only items with a fee and a conversion rate.')
-            . ($cost_key !== 'month' ? ' ' . _('The lists they link to also show items without them.') : '') . '</p>';
+            . ($cost_key !== 'month' ? ' ' . _('The linked lists also show items without a fee or a conversion rate.') : '') . '</p>';
     }
     if ($report_section == 'hosting') {
         echo '<p class="domainmod-intro">' . ($cost_key === 'month'
@@ -382,7 +382,9 @@ if ($submission_failed != 1) {
         } elseif ($report_section == 'domains') {
             $report_empty_text = _('No live domains with a fee and a conversion rate expire between these dates.');
         } else {
-            $report_empty_text = _('No live SSL certificates with a fee and a conversion rate expire between these dates.');
+            $report_empty_text = DomainMOD\SslOrderDate::isAvailable()
+                ? _('No live SSL certificates with a fee and a conversion rate are due for renewal between these dates.')
+                : _('No live SSL certificates with a fee and a conversion rate expire between these dates.');
         }
         // The link back to every date is left out when clearing the range would change nothing
         echo $layout->emptyState('bi-calendar-x', _('No costs in this date range'), $report_empty_text, '', '',

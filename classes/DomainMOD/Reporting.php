@@ -94,12 +94,15 @@ class Reporting
 
     /*
      * renewalDomains()'s rows one at a time, in the same order, as a generator (see eachRow()), for the Dashboard's
-     * renewal chart, so a very large installation's renewals are never all held in memory. Nothing is read until the
-     * first row is asked for.
+     * renewal chart and the calendar feed, so a very large installation's renewals are never all held in memory.
+     * Nothing is read until the first row is asked for. $start_date is as renewalDomains() takes it, $segment_id (0 for
+     * none) keeps only the segment's domains, and $user_id is the user whose conversion rates turn the costs into their
+     * currency (the signed-in user's when it's null), for the calendar feed, which has no session.
      */
-    public function renewalDomainsEach($end_date)
+    public function renewalDomainsEach($end_date, $start_date = '', $segment_id = 0, $user_id = null)
     {
-        yield from self::eachRow(Database::getInstance()->cnxx, $this->renewalDomainRows($end_date, '', false, true));
+        yield from self::eachRow(Database::getInstance()->cnxx, $this->renewalDomainRows($end_date, $start_date, false, true,
+            $segment_id, $user_id));
     }
 
     // renewalDomainsWithStatus()'s rows one at a time, in the same order, as renewalDomainsEach() gives renewalDomains()'s
@@ -111,18 +114,23 @@ class Reporting
 
     /*
      * The statement behind renewalDomains() and renewalDomainsWithStatus(), with the status columns when $with_status.
-     * With $statement, it returns the statement with its values bound but not run, for eachRow().
+     * With $statement, it returns the statement with its values bound but not run, for eachRow(). $segment_id and
+     * $user_id are as renewalDomainsEach() takes them. The segment's domains are found with the subquery the Domains
+     * list's menus use, with the id bound, so a large segment never builds a long statement.
      */
-    private function renewalDomainRows($end_date, $start_date, $with_status, $statement = false)
+    private function renewalDomainRows($end_date, $start_date, $with_status, $statement = false, $segment_id = 0, $user_id = null)
     {
         $pdo = Database::getInstance()->cnxx;
         $status_columns = $with_status ? ", d.transfer_lock, (" . DomainStatus::findInSet(array_merge(DomainStatus::HOLD_CODES,
             DomainStatus::DELETION_CODES), 'd.epp_status') . ") AS registry_problem" : "";
+        // Renew or Drop's decision and the status it's read with (see RenewalDecision), once its columns are there, so the
+        // at-risk rules can leave a domain the user means to drop alone
+        $decision_columns = RenewalDecision::isAvailable($pdo) ? ", d.active, d.renewal_decision, d.renewal_decision_expiry" : "";
 
         $stmt = $pdo->prepare("
             SELECT d.id, d.domain, d.expiry_date, d.autorenew, d.privacy, r.name AS registrar_name,
                 o.name AS owner_name, ra.username, (f.id IS NOT NULL) AS has_fee, (cc.id IS NOT NULL) AS has_rate,
-                d.total_cost * cc.conversion AS converted_cost" . $status_columns . "
+                d.total_cost * cc.conversion AS converted_cost" . $status_columns . $decision_columns . "
             FROM domains AS d
             LEFT JOIN registrars AS r ON d.registrar_id = r.id
             LEFT JOIN registrar_accounts AS ra ON d.account_id = ra.id
@@ -132,11 +140,13 @@ class Reporting
             LEFT JOIN currency_conversions AS cc ON cc.currency_id = fc.id AND cc.user_id = :user_id
             WHERE d.active NOT IN ('0', '10')
               AND d.expiry_date < :end_date" . ($start_date !== '' ? "
-              AND d.expiry_date >= :start_date" : "") . "
+              AND d.expiry_date >= :start_date" : "") . ((int) $segment_id > 0 ? "
+              AND d.domain IN (SELECT domain FROM segment_data WHERE segment_id = :segment_id)" : "") . "
             ORDER BY d.expiry_date, d.domain");
-        $stmt->bindValue('user_id', (int) ($_SESSION['s_user_id'] ?? 0), \PDO::PARAM_INT);
+        $stmt->bindValue('user_id', (int) ($user_id ?? $_SESSION['s_user_id'] ?? 0), \PDO::PARAM_INT);
         $stmt->bindValue('end_date', $end_date, \PDO::PARAM_STR);
         if ($start_date !== '') $stmt->bindValue('start_date', $start_date, \PDO::PARAM_STR);
+        if ((int) $segment_id > 0) $stmt->bindValue('segment_id', (int) $segment_id, \PDO::PARAM_INT);
         if ($statement) return $stmt;
         $stmt->execute();
 
@@ -148,16 +158,40 @@ class Reporting
      * ones included, for SSL Renewals and At-Risk SSL Certificates: the SSL twin of renewalDomains(). Each row
      * also carries its domain's id, name, expiry date, and status, for the At-Risk report's domain checks. Fees and
      * conversion rates are left joins, so a certificate with no fee, or whose fee's currency has no rate for the user,
-     * is still listed with has_fee and has_rate saying why. Sorted by expiry date. $start_date (YYYY-MM-DD, included)
-     * limits the rows to those expiring on or after it, as renewalDomains() does. With $statement, it returns the
-     * statement with its values bound but not run, for renewalCertsEach().
+     * is still listed with has_fee and has_rate saying why. Sorted by expiry date.
+     *
+     * Each row also has its Order Expiry Date (order_expiry_date, the empty 1970-01-01 when it isn't set, or before the
+     * database update adds it), its renewal date (renewal_date), and its next date (next_date), see SslOrderDate, and
+     * each reader picks the date it needs. Without $start_date, the rows are those whose next date is before
+     * $end_date. With $start_date (YYYY-MM-DD, included, the Renewal Calendar's month), only the rows with an item from
+     * $start_date up to $end_date: the renewal date, or the Expiry Date when it makes a Reissue item (see
+     * SslOrderDate::reissueFirst()). With $statement, it returns the statement with its values bound but not run, for
+     * renewalCertsEach(). $sort_by ('renewal_date' or 'next_date') sorts them by that date instead, then by name, in
+     * the database's own name order, as the Expiry Date sort does (the same order until the update adds order dates).
+     * $segment_id (0 for none) keeps only the certificates whose linked domain is in the segment, and $user_id is the
+     * user whose conversion rates turn the costs into their currency (the signed-in user's when it's null), for the
+     * calendar feed.
      */
-    public function renewalCerts($end_date, $start_date = '', $statement = false)
+    public function renewalCerts($end_date, $start_date = '', $statement = false, $sort_by = 'expiry_date', $segment_id = 0, $user_id = null)
     {
         $pdo = Database::getInstance()->cnxx;
+        $order_dates = SslOrderDate::isAvailable($pdo);
+        $renewal = SslOrderDate::renewalSql('sslc', $order_dates);
+        $next = SslOrderDate::nextSql('sslc', $order_dates);
+
+        // Each placeholder is used once (emulated prepares are off)
+        if ($start_date === '') {
+            $bounds = $next . " < :end_date";
+        } else {
+            $bounds = "((" . $renewal . " >= :start_date AND " . $renewal . " < :end_date)" . ($order_dates ? "
+                OR (" . SslOrderDate::reissueFirstSql('sslc') . " AND sslc.expiry_date >= :start_date_reissue
+                    AND sslc.expiry_date < :end_date_reissue)" : "") . ")";
+        }
 
         $stmt = $pdo->prepare("
-            SELECT sslc.id, sslc.name, sslc.expiry_date, sslp.name AS provider_name, o.name AS owner_name,
+            SELECT sslc.id, sslc.name, sslc.expiry_date, " . ($order_dates ? "sslc.order_expiry_date"
+                : "'" . SslOrderDate::NOT_SET . "' AS order_expiry_date") . ", " . $renewal . " AS renewal_date,
+                " . $next . " AS next_date, sslp.name AS provider_name, o.name AS owner_name,
                 sslpa.username, sslcf.type, d.id AS domain_id, d.domain, d.expiry_date AS domain_expiry_date,
                 d.active AS domain_active, (f.id IS NOT NULL) AS has_fee, (cc.id IS NOT NULL) AS has_rate,
                 sslc.total_cost * cc.conversion AS converted_cost
@@ -171,22 +205,31 @@ class Reporting
             LEFT JOIN currencies AS fc ON fc.id = f.currency_id
             LEFT JOIN currency_conversions AS cc ON cc.currency_id = fc.id AND cc.user_id = :user_id
             WHERE sslc.active NOT IN ('0', '10')
-              AND sslc.expiry_date < :end_date" . ($start_date !== '' ? "
-              AND sslc.expiry_date >= :start_date" : "") . "
-            ORDER BY sslc.expiry_date, sslc.name");
-        $stmt->bindValue('user_id', (int) ($_SESSION['s_user_id'] ?? 0), \PDO::PARAM_INT);
+              AND " . $bounds . ((int) $segment_id > 0 ? "
+              AND d.domain IN (SELECT domain FROM segment_data WHERE segment_id = :segment_id)" : "") . "
+            ORDER BY " . (in_array($sort_by, array('renewal_date', 'next_date'), true) ? $sort_by : "sslc.expiry_date") . ", sslc.name");
+        $stmt->bindValue('user_id', (int) ($user_id ?? $_SESSION['s_user_id'] ?? 0), \PDO::PARAM_INT);
         $stmt->bindValue('end_date', $end_date, \PDO::PARAM_STR);
-        if ($start_date !== '') $stmt->bindValue('start_date', $start_date, \PDO::PARAM_STR);
+        if ((int) $segment_id > 0) $stmt->bindValue('segment_id', (int) $segment_id, \PDO::PARAM_INT);
+        if ($start_date !== '') {
+            $stmt->bindValue('start_date', $start_date, \PDO::PARAM_STR);
+            if ($order_dates) {
+                $stmt->bindValue('start_date_reissue', $start_date, \PDO::PARAM_STR);
+                $stmt->bindValue('end_date_reissue', $end_date, \PDO::PARAM_STR);
+            }
+        }
         if ($statement) return $stmt;
         $stmt->execute();
 
         return $stmt->fetchAll();
     }
 
-    // renewalCerts()'s rows one at a time, in the same order, as renewalDomainsEach() gives renewalDomains()'s
-    public function renewalCertsEach($end_date)
+    // renewalCerts()'s rows one at a time, in the same order (sorted by $sort_by, as renewalCerts() sorts them), as
+    // renewalDomainsEach() gives renewalDomains()'s, with renewalCerts()'s $start_date, $segment_id, and $user_id
+    public function renewalCertsEach($end_date, $sort_by = 'expiry_date', $start_date = '', $segment_id = 0, $user_id = null)
     {
-        yield from self::eachRow(Database::getInstance()->cnxx, $this->renewalCerts($end_date, '', true));
+        yield from self::eachRow(Database::getInstance()->cnxx, $this->renewalCerts($end_date, $start_date, true, $sort_by,
+            $segment_id, $user_id));
     }
 
     /*
@@ -228,38 +271,54 @@ class Reporting
     }
 
     /*
+     * The first day of the Dashboard chart's hosting payments: $hosting_today (the hosting date, see
+     * Hosting::hostingDate()), as Hosting Renewals and All Renewals count from it, so a projected renewal earlier this
+     * month that has already passed isn't in this month's bar. While the hosting date is still in the month before
+     * $today's (the user's date), the chart's months start with $today's, so it's the first of that month.
+     */
+    public function hostingChartStart($today, $hosting_today)
+    {
+        return max(substr($today, 0, 7) . '-01', (string) $hosting_today);
+    }
+
+    /*
      * The renewal chart's bars from renewalDomains() rows (an array, or renewalDomainsEach()'s generator): Overdue
      * (expiring before $today, shown only when there are some), then one per month from $today's month through the
      * 11th month after it. Each bar has its label, the number of domains, the cost of those with a fee and a rate, and
-     * how many are left out of the cost for having neither.
+     * how many are left out of the cost for missing either ('missing'), of which 'no_fee' have no fee. $date_field is the row's date to place it by: expiry_date,
+     * or renewal_date for renewalCerts() rows, so a certificate's cost falls when its order renews.
      */
-    public function renewalMonths($rows, $today)
+    public function renewalMonths($rows, $today, $date_field = 'expiry_date')
     {
         $this_month = (int) substr($today, 0, 4) * 12 + (int) substr($today, 5, 2) - 1;
 
-        $overdue = array('label' => _('Overdue'), 'count' => 0, 'cost' => 0.0, 'missing' => 0, 'overdue' => true);
+        $overdue = array('label' => _('Overdue'), 'count' => 0, 'cost' => 0.0, 'missing' => 0, 'no_fee' => 0,
+            'overdue' => true);
         $months = array();
         for ($i = 0; $i < 12; $i++) {
             $month_number = ($this_month + $i) % 12 + 1;
             $year = intdiv($this_month + $i, 12);
             $months[$i] = array('label' => $this->monthName($month_number) . ' ' . $year, 'count' => 0, 'cost' => 0.0,
-                'missing' => 0, 'overdue' => false);
+                'missing' => 0, 'no_fee' => 0, 'overdue' => false);
         }
 
         foreach ($rows as $row) {
-            if ($row->expiry_date < $today) {
+            // A row read without the field (an older row shape) falls back to its expiry date
+            $date = (string) ($row->{$date_field} ?? $row->expiry_date);
+            if ($date < $today) {
                 $bucket = &$overdue;
             } else {
-                $index = (int) substr($row->expiry_date, 0, 4) * 12 + (int) substr($row->expiry_date, 5, 2) - 1 -
-                    $this_month;
+                $index = (int) substr($date, 0, 4) * 12 + (int) substr($date, 5, 2) - 1 - $this_month;
                 if ($index < 0 || $index > 11) continue;
                 $bucket = &$months[$index];
             }
             $bucket['count']++;
             if ($row->has_fee && $row->has_rate) {
-                $bucket['cost'] += (float) $row->converted_cost;
+                // To the cent, as the row shows it, so the bars add up to the list's rows
+                $bucket['cost'] += round((float) $row->converted_cost, 2);
             } else {
                 $bucket['missing']++;
+                if (!$row->has_fee) $bucket['no_fee']++;
             }
             unset($bucket);
         }
@@ -274,10 +333,10 @@ class Reporting
      * $overdue_before (the hosting date, see Hosting::hostingDate()) has a renewal state (Hosting::renewalState()): an
      * overdue one's stored date goes in 'overdue' instead of its month, a stored date waiting for its renewal to be
      * confirmed goes in no bucket (it may already be paid, and it isn't overdue), and either way its later renewals are
-     * projected into their months as usual. Returns 'YYYY-MM' (and
-     * 'overdue', when any service is) => array('count' => the payments, 'cost' => the cost of those with a fee and a
-     * rate, 'missing' => the payments left out of the cost for having neither), or an empty list before the database
-     * update that adds the hosting tables.
+     * projected into their months as usual. Returns 'YYYY-MM' (and 'overdue', when any service is) => array('count' =>
+     * the payments, 'cost' => the cost of those with a fee and a rate, 'missing' => the payments left out of the cost for
+     * missing either, 'no_fee' => those of them with no fee), or an empty list before the database update that adds the
+     * hosting tables.
      */
     public function renewalHostingMonths($start, $end, $overdue_before = '')
     {
@@ -312,13 +371,14 @@ class Reporting
     public function hostingMonths($rows, $start, $end, $overdue_before = '')
     {
         $months = array();
-        $add = function ($key, $has_cost, $cost) use (&$months) {
-            if (!isset($months[$key])) $months[$key] = array('count' => 0, 'cost' => 0.0, 'missing' => 0);
+        $add = function ($key, $has_cost, $cost, $has_fee) use (&$months) {
+            if (!isset($months[$key])) $months[$key] = array('count' => 0, 'cost' => 0.0, 'missing' => 0, 'no_fee' => 0);
             $months[$key]['count']++;
             if ($has_cost) {
-                $months[$key]['cost'] += (float) $cost;
+                $months[$key]['cost'] += round((float) $cost, 2);
             } else {
                 $months[$key]['missing']++;
+                if (!$has_fee) $months[$key]['no_fee']++;
             }
         };
         foreach ($rows as $row) {
@@ -326,14 +386,14 @@ class Reporting
             $stored = (string) $row->expiry_date;
             $state = $overdue_before !== '' ? Hosting::renewalState($row->active ?? Hosting::ACTIVE, $row->autorenew ?? 0,
                 $stored, $row->billing_term, $overdue_before) : '';
-            if ($state === Hosting::STATE_OVERDUE) $add('overdue', $has_cost, $row->converted_cost);
+            if ($state === Hosting::STATE_OVERDUE) $add('overdue', $has_cost, $row->converted_cost, $row->has_fee);
             // A billing term DomainMOD doesn't know gives no projected renewals (an overdue stored date is counted above)
             if (!Hosting::validTerm($row->billing_term)) continue;
             foreach (Hosting::renewalsInRange($stored, $row->billing_term, $row->renewal_day, $start, $end) as $date) {
                 // A passed stored date leaves its own month: an overdue one is in the Overdue bar, and one waiting for
                 // its renewal to be confirmed is in no bar
                 if ($state !== '' && $date === $stored) continue;
-                $add(substr($date, 0, 7), $has_cost, $row->converted_cost);
+                $add(substr($date, 0, 7), $has_cost, $row->converted_cost, $row->has_fee);
             }
         }
         return $months;
@@ -352,9 +412,9 @@ class Reporting
     public function renewalMonthsBoth($domain_rows, $cert_rows, $today, $hosting_months = null)
     {
         $domains = $this->renewalMonths($domain_rows, $today);
-        $certs = $this->renewalMonths($cert_rows, $today);
+        $certs = $this->renewalMonths($cert_rows, $today, 'renewal_date');
 
-        $empty = array('label' => _('Overdue'), 'count' => 0, 'cost' => 0.0, 'missing' => 0, 'overdue' => true);
+        $empty = array('label' => _('Overdue'), 'count' => 0, 'cost' => 0.0, 'missing' => 0, 'no_fee' => 0, 'overdue' => true);
         $hosting_overdue = !empty($hosting_months['overdue']['count']);
         if ($hosting_overdue && empty($domains[0]['overdue']) && empty($certs[0]['overdue'])) {
             array_unshift($domains, $empty);
@@ -375,7 +435,7 @@ class Reporting
                 'certs' => $certs[$index],
                 'cost' => $domain_month['cost'] + $certs[$index]['cost']);
             if ($hosting_months !== null) {
-                $hosting = array('label' => $domain_month['label'], 'count' => 0, 'cost' => 0.0, 'missing' => 0,
+                $hosting = array('label' => $domain_month['label'], 'count' => 0, 'cost' => 0.0, 'missing' => 0, 'no_fee' => 0,
                     'overdue' => $domain_month['overdue']);
                 if ($domain_month['overdue']) {
                     if ($hosting_overdue) $hosting = array_merge($hosting, $hosting_months['overdue']);
@@ -396,11 +456,21 @@ class Reporting
      * The At-Risk Domains from renewalDomains() rows, the domains that might not renew: every overdue domain, and every
      * domain expiring from $today through $risk_end (the next 30 days) with auto-renewal off. With
      * renewalDomainsWithStatus() rows, a domain in that window without a transfer lock, or that the registry has on
-     * hold or is deleting or restoring, is at risk too (an overdue one is listed anyway).
+     * hold or is deleting or restoring, is at risk too (an overdue one is listed anyway). A domain marked to drop (see
+     * isDropping()) is listed only within the window, while auto-renewal is on, or for a transfer lock that's off while
+     * it's still to renew, or a registry problem.
      */
     public function atRiskDomains($rows, $today, $risk_end)
     {
         return array_values(array_filter($rows, function ($row) use ($today, $risk_end) {
+            // A domain the user means to drop (see RenewalDecision) isn't at risk of lapsing: within the window, it's
+            // listed only while auto-renewal is on (it may renew), or for a transfer lock that's off or a registry problem
+            if (self::isDropping($row)) {
+                if ($row->expiry_date > $risk_end) return false;
+                if ($row->autorenew == '1') return true;
+                return isset($row->transfer_lock) && (($row->expiry_date >= $today
+                    && (int) $row->transfer_lock === DomainStatus::LOCK_OFF) || (int) $row->registry_problem === 1);
+            }
             if ($row->expiry_date < $today) return true;
             if ($row->expiry_date > $risk_end) return false;
             if ($row->autorenew != '1') return true;
@@ -413,13 +483,25 @@ class Reporting
      * Why an At-Risk Domains row is listed, as the report's reason keys, in the report's order: overdue (past its expiry
      * date), soon (due from $today through $soon_end, the next DUE_SOON_DAYS days, when it's given), autorenew (auto-renewal off, only while it's still to renew), nofee (no fee, or no conversion rate for its
      * currency), and with renewalDomainsWithStatus() rows, lock (no transfer lock, only while it's still to renew) and
-     * registry (on hold, or being deleted or restored by the registry, whether overdue or not). The report's tiles, its
-     * badges, and the Dashboard's line all count these, so they always agree.
+     * registry (on hold, or being deleted or restored by the registry, whether overdue or not). A domain marked to drop
+     * has dropping (auto-renewal on, so its registrar may renew it) instead of overdue, soon, and autorenew. The
+     * report's tiles, its badges, and the Dashboard's line all count these, so they always agree.
      */
     public static function atRiskDomainReasons($row, $today, $soon_end = null)
     {
         $overdue = $row->expiry_date < $today;
         $keys = array();
+        // A domain marked to drop (see isDropping()) has none of the lapse reasons (overdue, soon, and auto-renewal off),
+        // and dropping instead while auto-renewal is on, overdue or not
+        if (self::isDropping($row)) {
+            if ($row->autorenew == '1') $keys[] = 'dropping';
+            if (!$row->has_fee || !$row->has_rate) $keys[] = 'nofee';
+            if (isset($row->transfer_lock)) {
+                if (!$overdue && (int) $row->transfer_lock === DomainStatus::LOCK_OFF) $keys[] = 'lock';
+                if ((int) $row->registry_problem === 1) $keys[] = 'registry';
+            }
+            return $keys;
+        }
         if ($overdue) $keys[] = 'overdue';
         if (!$overdue && $soon_end !== null && $row->expiry_date <= $soon_end) $keys[] = 'soon';
         if (!$overdue && $row->autorenew != '1') $keys[] = 'autorenew';
@@ -432,25 +514,48 @@ class Reporting
     }
 
     /*
-     * The At-Risk SSL Certificates from renewalCerts() rows: every certificate that's overdue or expires from $today
-     * through $risk_end (the next 30 days). DomainMOD doesn't record whether a certificate renews itself, so every
-     * certificate in the window is listed. Each row gains its reasons: overdue, soon (due from $today through $soon_end,
-     * the next DUE_SOON_DAYS days, when it's given), expiring (only when not overdue),
-     * domain (with domain_problem naming what's wrong with its domain, never for a certificate with no domain), and
-     * nofee.
+     * Whether a renewalDomains() row is a live domain whose current decision is Drop (RenewalDecision::current()), read
+     * once Renew or Drop's columns are there. A row without them never is.
+     */
+    public static function isDropping($row)
+    {
+        if (!isset($row->renewal_decision)) return false;
+        return RenewalDecision::current($row->renewal_decision, $row->renewal_decision_expiry, $row->expiry_date,
+            $row->active) === RenewalDecision::STATE_DROP;
+    }
+
+    /*
+     * The At-Risk SSL Certificates from renewalCerts() rows: every certificate whose Expiry Date or Order Expiry Date is
+     * overdue or from $today through $risk_end (the next 30 days). DomainMOD doesn't record whether a certificate renews
+     * itself, so every certificate in the window is listed. Each row gains its reasons:
+     * - overdue, soon (due from $today through $soon_end, the next DUE_SOON_DAYS days, when it's given), and expiring
+     *   (only when not overdue), all three for its Expiry Date, and none of them when the certificate has an order date
+     *   and its Expiry Date was never set,
+     * - order, when its order date is in the window or has passed, with order_ended saying whether it has passed,
+     * - domain, with domain_problem naming what's wrong with its domain (never for a certificate with no domain),
+     * - and nofee.
+     * Each row also gains next_date (see SslOrderDate::nextDate()), when it wasn't read with one.
      */
     public function atRiskCerts($rows, $today, $risk_end, $soon_end = null)
     {
         $listed = array();
         foreach ($rows as $row) {
-            if ($row->expiry_date > $risk_end) continue;
+            $dates = (array) $row;
+            $has_order = SslOrderDate::hasOrderDate($dates);
+            $expiry_counts = !($has_order && SslOrderDate::expiryUnset($dates));
+            $expiry_in = $expiry_counts && $row->expiry_date <= $risk_end;
+            $order_in = $has_order && $dates['order_expiry_date'] <= $risk_end;
+            if (!$expiry_in && !$order_in) continue;
             $reasons = array();
-            if ($row->expiry_date < $today) {
+            if ($expiry_in && $row->expiry_date < $today) {
                 $reasons[] = 'overdue';
-            } else {
+            } elseif ($expiry_in) {
                 if ($soon_end !== null && $row->expiry_date <= $soon_end) $reasons[] = 'soon';
                 $reasons[] = 'expiring';
             }
+            $row->order_ended = $order_in && $dates['order_expiry_date'] < $today;
+            if ($order_in) $reasons[] = 'order';
+            if (!isset($row->next_date)) $row->next_date = SslOrderDate::nextDate($dates);
             // A certificate with no domain (a NULL joined domain) has no domain problem, since it doesn't need one
             $row->domain_problem = '';
             if ($row->domain_id === null) {
@@ -478,6 +583,8 @@ class Reporting
     public function renewalMonthsTable($months, $item = 'domains')
     {
         $currency = new Currency();
+        // Each month's "has no fee or rate" note links to its type's missing fees when any of its renewals has no fee
+        $fee_notes = new FeeNotes(!empty($_SESSION['s_read_only']));
         $name = $item == 'certs' ? _('SSL Renewal Costs, Next 12 Months') : _('Renewal Costs, Next 12 Months');
         ob_start(); ?>
 
@@ -501,9 +608,9 @@ class Reporting
                     if ($month['missing'] > 0) { ?>
                         <br><span class="small text-body-secondary"><?php
                         if ($item == 'certs') {
-                            echo sprintf(ngettext('%s SSL certificate has no fee or rate', '%s SSL certificates have no fee or rate', $month['missing']), number_format($month['missing']));
+                            echo $fee_notes->missingLink('ssl', sprintf(ngettext('%s SSL certificate has no fee or rate', '%s SSL certificates have no fee or rate', $month['missing']), number_format($month['missing'])), $month['no_fee']);
                         } else {
-                            echo sprintf(ngettext('%s domain has no fee or rate', '%s domains have no fee or rate', $month['missing']), number_format($month['missing']));
+                            echo $fee_notes->missingLink('domains', sprintf(ngettext('%s domain has no fee or rate', '%s domains have no fee or rate', $month['missing']), number_format($month['missing'])), $month['no_fee']);
                         } ?></span><?php
                     } ?></td>
                 </tr><?php
@@ -525,6 +632,8 @@ class Reporting
     public function renewalMonthsBothTable($months)
     {
         $currency = new Currency();
+        // Each month's "has no fee or rate" note links to its type's missing fees when any of its renewals has no fee
+        $fee_notes = new FeeNotes(!empty($_SESSION['s_read_only']));
         $format = function ($amount) use ($currency) {
             return $currency->format($amount, $_SESSION['s_default_currency_symbol'], $_SESSION['s_default_currency_symbol_order'], $_SESSION['s_default_currency_symbol_space']);
         };
@@ -552,17 +661,17 @@ class Reporting
                     <th scope="row"><?php echo $month['label']; ?></th>
                     <td><?php echo $format($month['domains']['cost']); ?><?php
                     if ($month['domains']['missing'] > 0) { ?>
-                        <br><span class="small text-body-secondary"><?php echo sprintf(ngettext('%s domain has no fee or rate', '%s domains have no fee or rate', $month['domains']['missing']), number_format($month['domains']['missing'])); ?></span><?php
+                        <br><span class="small text-body-secondary"><?php echo $fee_notes->missingLink('domains', sprintf(ngettext('%s domain has no fee or rate', '%s domains have no fee or rate', $month['domains']['missing']), number_format($month['domains']['missing'])), $month['domains']['no_fee']); ?></span><?php
                     } ?></td><?php
                     if ($with_hosting) { ?>
                         <td><?php echo $format($month['hosting']['cost']); ?><?php
                         if ($month['hosting']['missing'] > 0) { ?>
-                            <br><span class="small text-body-secondary"><?php echo sprintf(ngettext('%s hosting service has no fee or rate', '%s hosting services have no fee or rate', $month['hosting']['missing']), number_format($month['hosting']['missing'])); ?></span><?php
+                            <br><span class="small text-body-secondary"><?php echo $fee_notes->missingLink('hosting', sprintf(ngettext('%s hosting service has no fee or rate', '%s hosting services have no fee or rate', $month['hosting']['missing']), number_format($month['hosting']['missing'])), $month['hosting']['no_fee']); ?></span><?php
                         } ?></td><?php
                     } ?>
                     <td><?php echo $format($month['certs']['cost']); ?><?php
                     if ($month['certs']['missing'] > 0) { ?>
-                        <br><span class="small text-body-secondary"><?php echo sprintf(ngettext('%s SSL certificate has no fee or rate', '%s SSL certificates have no fee or rate', $month['certs']['missing']), number_format($month['certs']['missing'])); ?></span><?php
+                        <br><span class="small text-body-secondary"><?php echo $fee_notes->missingLink('ssl', sprintf(ngettext('%s SSL certificate has no fee or rate', '%s SSL certificates have no fee or rate', $month['certs']['missing']), number_format($month['certs']['missing'])), $month['certs']['no_fee']); ?></span><?php
                     } ?></td>
                     <td><?php echo $format($month['cost']); ?></td>
                 </tr><?php

@@ -35,16 +35,35 @@ class Maintenance
         $this->time = new Time();
     }
 
+    /*
+     * The Sign-in Log's entries past its retention setting, and the sign-in limits' expired rows, each in its own try,
+     * so a failure is logged and the rest of the clean-up still runs
+     */
+    protected function pruneSignIns($pdo)
+    {
+        try {
+            SignInLog::prune($pdo);
+        } catch (\Throwable $e) {
+            $this->log->error('Unable to prune the Sign-in Log', array('Error' => $e->getMessage()));
+        }
+        try {
+            SignInLimit::prune($pdo);
+        } catch (\Throwable $e) {
+            $this->log->error('Unable to prune the sign-in limits', array('Error' => $e->getMessage()));
+        }
+    }
+
     // $user_id is who started it (Run Now on the Task Scheduler page), or 0 for DomainMOD itself (cron)
     public function performCleanup($user_id = 0)
     {
         /*
          * The steps that change items run in one transaction, recorded in the Change History as one maintenance action:
-         * the domain names the clean-up lowercases (captured first, only the ones it changes), and every cost the fee
-         * recalculation really moves (captured into temporary tables, see ChangeHistoryOperation::captureCosts()), so an
-         * ordinary day records nothing
+         * every cost the fee recalculation really moves (captured into temporary tables, see
+         * ChangeHistoryOperation::captureCosts()), so an ordinary day records nothing. The domain names are lowercased
+         * first, in a short action of their own (see lowercaseDomainNames()).
          */
         $pdo = $this->deeb->cnxx;
+        $this->lowercaseDomainNames((int) $user_id);
         // REPEATABLE READ, so the locking reads' next-key locks hold even on a server whose default is READ COMMITTED
         $pdo->exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
         $pdo->beginTransaction();
@@ -54,15 +73,6 @@ class Maintenance
             $history_op = (new ChangeHistory($pdo))->start(ChangeHistory::SOURCE_MAINTENANCE, (int) $user_id, 'cleanup');
             // One fee change at a time (the fee pages take the same lock first), so they never deadlock
             $history_op->holdNamedLock('domainmod_fee_changes_' . substr(md5(DB_NAME), 0, 12));
-            $stmt = $pdo->query("
-                SELECT id
-                FROM domains
-                WHERE BINARY domain <> BINARY LOWER(domain)
-                ORDER BY id
-                FOR UPDATE");
-            $history_names = $history_op->capture('domain', array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN)),
-                array('domain'), false);
-            $stmt->closeCursor();
             $history_domain_costs = $history_op->captureCosts('domain');
             $history_ssl_costs = $history_op->captureCosts('ssl');
 
@@ -72,13 +82,11 @@ class Maintenance
             FeeAssign::recordCleared($history_op, 'domain', FeeAssign::clearDangling($pdo, 'domain'));
             FeeAssign::recordCleared($history_op, 'ssl', FeeAssign::clearDangling($pdo, 'ssl'));
 
-            $this->lowercaseDomains();
             $this->lowercaseTlds($history_op);
             $this->updateTlds();
             $this->updateSegments();
             $this->updateAllFees();
 
-            $history_op->compare($history_names);
             $history_op->compareCosts($history_domain_costs);
             $history_op->compareCosts($history_ssl_costs);
             $history_op->finish();
@@ -92,17 +100,16 @@ class Maintenance
 
         }
 
-        $this->deleteUnusedFees('fees', 'domains', (int) $user_id);
-        $this->deleteUnusedFees('ssl_fees', 'ssl_certs', (int) $user_id);
-        // The fee work is done, so the action (and its fee-change lock) goes before the steps that don't touch fees
+        // The fee work is done, so the action (and its fee-change lock) goes before the steps that don't touch fees. No fee
+        // is ever deleted here, used or not, since a fee is often entered before its first domain, hosting service, or SSL
+        // certificate (a fee nothing uses is deleted from its own edit page's Danger Zone).
         $history_op = null;
 
         /*
          * The hosting fees, as their own step once the domain and SSL fee steps have committed (it holds the hosting lock
          * and owns its transaction, so it never runs inside another one, and it starts after the fee-change lock has gone,
          * so the two locks are never held together). If the hosting data stays busy, or the step fails, only it is
-         * skipped: the rest of the clean-up still runs, and the result says so (see hostingFeeWarning()). Unused hosting
-         * fees are never deleted, since a fee is often added before its first service.
+         * skipped: the rest of the clean-up still runs, and the result says so (see hostingFeeWarning()).
          */
         $this->hosting_fee_warning = '';
         if (Hosting::isAvailable($pdo)) {
@@ -136,6 +143,7 @@ class Maintenance
 
         // The Change History's pruning, and any custom field columns a delete or add left part-way
         (new ChangeHistory($pdo))->prune();
+        $this->pruneSignIns($pdo);
         $this->dropOrphanCustomFieldColumns();
         // Refresh Domains schedules whose domain is gone (a failure is logged, so the rest of the run goes on)
         try {
@@ -166,6 +174,15 @@ class Maintenance
         } catch (\Throwable $e) {
             try {
                 $this->log->warning('Unable to clean up the Live DNS checks', array('Error' => $e->getMessage()));
+            } catch (\Throwable $log_error) {
+            }
+        }
+        // Redirect checks whose domain is gone (a failure is logged, so the rest of the run goes on)
+        try {
+            RedirectCheck::cleanup($pdo);
+        } catch (\Throwable $e) {
+            try {
+                $this->log->warning('Unable to clean up the redirect checks', array('Error' => $e->getMessage()));
             } catch (\Throwable $log_error) {
             }
         }
@@ -200,9 +217,79 @@ class Maintenance
         CustomFieldSchema::dropOrphans($pdo, 'hosting');
     }
 
-    public function lowercaseDomains()
+    /*
+     * The clean-up's domain names (lowercaseDomains()), in their own short transaction, recorded in the Change History
+     * as a maintenance action of their own (only the names it changes are captured, so a quiet day records nothing). The
+     * names that need it are found first with a plain read, which waits on no other request's row locks, so a day with
+     * none takes no lock at all. Otherwise it holds the hostname lock, taken before the transaction (the lock order in
+     * Subdomains), so no domain or subdomain is added or renamed meanwhile, and only for this step, never while the fee
+     * steps wait for their own lock. Inside it, only those rows are locked, by id. While the hostname lock stays busy, the
+     * names wait for the next run.
+     */
+    protected function lowercaseDomainNames($user_id)
     {
-        $this->deeb->cnxx->query("UPDATE domains SET domain = LOWER(domain)");
+        $pdo = $this->deeb->cnxx;
+        $found = array_map('intval', $pdo->query("
+            SELECT id
+            FROM domains
+            WHERE BINARY domain <> BINARY LOWER(domain)
+            ORDER BY id")->fetchAll(\PDO::FETCH_COLUMN));
+        if (!$found) return;
+        if (!Subdomains::lockHostnames($pdo)) return;
+
+        try {
+
+            $pdo->exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+            $pdo->beginTransaction();
+            $history_op = (new ChangeHistory($pdo))->start(ChangeHistory::SOURCE_MAINTENANCE, (int) $user_id, 'cleanup');
+            // The same rows, locked by id, leaving out any renamed to lowercase in the meantime
+            $ids = array();
+            foreach (array_chunk($found, ChangeHistory::MAX_CHUNK) as $chunk) {
+                $stmt = $pdo->query("
+                    SELECT id
+                    FROM domains
+                    WHERE id IN (" . implode(',', $chunk) . ")
+                      AND BINARY domain <> BINARY LOWER(domain)
+                    ORDER BY id
+                    FOR UPDATE");
+                $ids = array_merge($ids, array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN)));
+                $stmt->closeCursor();
+            }
+            $history_names = $history_op->capture('domain', $ids, array('domain'), false);
+            $this->lowercaseDomains($ids);
+            $history_op->compare($history_names);
+            $history_op->finish();
+            $pdo->commit();
+
+        } catch (\Throwable $e) {
+
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+
+        } finally {
+
+            Subdomains::unlockHostnames($pdo);
+
+        }
+    }
+
+    /*
+     * Lowercases the names of the domains $ids, inside lowercaseDomainNames()'s transaction and under its hostname lock,
+     * except a name whose lowercase form is already stored as a subdomain. Lowercasing that one would keep one hostname
+     * in two places (see Subdomains), so it keeps its case until the subdomain is renamed or deleted.
+     */
+    public function lowercaseDomains(array $ids)
+    {
+        $pdo = $this->deeb->cnxx;
+        $subdomain_check = Subdomains::isAvailable($pdo) ? "
+                  AND LOWER(domain) NOT IN (SELECT subdomain FROM subdomains)" : "";
+        foreach (array_chunk(array_map('intval', $ids), ChangeHistory::MAX_CHUNK) as $chunk) {
+            $pdo->query("
+                UPDATE domains
+                SET domain = LOWER(domain)
+                WHERE id IN (" . implode(',', $chunk) . ")
+                  AND BINARY domain <> BINARY LOWER(domain)" . $subdomain_check);
+        }
     }
 
     /*
@@ -457,83 +544,6 @@ class Maintenance
         }
 
         return true;
-    }
-
-    /*
-     * Deletes the domain or SSL fees no item uses, recorded in a maintenance action (from 5.0.0), in its own transaction
-     * under the fee-change lock the fee pages and the clean-up take, a chunk of MAX_CHUNK fees at a time: the unused fees
-     * are locked (a locking read), the items still using any of them are read with a shared locking read (which holds
-     * their fee_id index ranges, so no item can take one of these fees until the commit) and those fees are left out,
-     * and each fee left gets its delete row with its snapshot before it's deleted. The delete removes only fees that are
-     * still unused, and if it removes any other number than the rows recorded, the whole run rolls back, so the deleted
-     * fees and the recorded delete rows always match. A fee that becomes used in between is neither deleted nor
-     * recorded, and one that becomes unused waits for the next run. A quiet day records nothing.
-     */
-    public function deleteUnusedFees($fee_table, $compare_table, $user_id = 0)
-    {
-        $types = array('fees' => 'dom_fee', 'ssl_fees' => 'ssl_fee');
-        $items = array('fees' => 'domains', 'ssl_fees' => 'ssl_certs');
-        if (!isset($types[$fee_table]) || $items[$fee_table] !== $compare_table) {
-            throw new \InvalidArgumentException('Only unused domain and SSL fees are deleted');
-        }
-        $pdo = $this->deeb->cnxx;
-
-        $pdo->exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-        $pdo->beginTransaction();
-
-        try {
-
-            $history_op = (new ChangeHistory($pdo))->start(ChangeHistory::SOURCE_MAINTENANCE, (int) $user_id, 'cleanup');
-            $history_op->holdNamedLock('domainmod_fee_changes_' . substr(md5(DB_NAME), 0, 12));
-
-            $last = 0;
-            do {
-                $stmt = $pdo->prepare("
-                    SELECT f.id
-                    FROM " . $fee_table . " AS f
-                    WHERE f.id > :last
-                      AND NOT EXISTS (SELECT 1 FROM " . $compare_table . " AS i WHERE i.fee_id = f.id)
-                    ORDER BY f.id
-                    LIMIT " . ChangeHistory::MAX_CHUNK . "
-                    FOR UPDATE");
-                $stmt->bindValue('last', $last, \PDO::PARAM_INT);
-                $stmt->execute();
-                $chunk = array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
-                $stmt->closeCursor();
-                if (!$chunk) break;
-                $last = end($chunk);
-
-                // The items that use one of these fees now, read with a shared lock: those fees stay
-                $stmt = $pdo->query("
-                    SELECT DISTINCT fee_id
-                    FROM " . $compare_table . "
-                    WHERE fee_id IN (" . implode(',', $chunk) . ")
-                    LOCK IN SHARE MODE");
-                $used = array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
-                $stmt->closeCursor();
-                $unused = array_values(array_diff($chunk, $used));
-                if (!$unused) continue;
-
-                $history_op->deleting($types[$fee_table], $unused, true);
-                $stmt = $pdo->prepare("
-                    DELETE FROM " . $fee_table . "
-                    WHERE id IN (" . implode(',', $unused) . ")
-                      AND NOT EXISTS (SELECT 1 FROM " . $compare_table . " AS i WHERE i.fee_id = " . $fee_table . ".id)");
-                $stmt->execute();
-                if ($stmt->rowCount() !== count($unused)) {
-                    throw new \RuntimeException('A fee was given to an item while unused fees were being deleted');
-                }
-            } while (count($chunk) === ChangeHistory::MAX_CHUNK);
-
-            $history_op->finish();
-            $pdo->commit();
-
-        } catch (\Throwable $e) {
-
-            if ($pdo->inTransaction()) $pdo->rollBack();
-            throw $e;
-
-        }
     }
 
     /*

@@ -40,7 +40,7 @@ if (isset($domainmod_page_actions_buffer) && ob_get_level() === $domainmod_page_
     <footer class="app-footer">
         <!-- To the right -->
         <div class="float-end d-none d-sm-inline">
-            Version <?php echo SOFTWARE_VERSION; ?>
+            <?php echo sprintf(htmlspecialchars(_('Version %s'), ENT_QUOTES, 'UTF-8'), $layout->ltr(SOFTWARE_VERSION)); ?>
         </div>
         <!-- Default to the left -->
         <?php echo sprintf(_('%s%s%s is open source software released under the %sGNU/GPL License%s.'), '<a href="http://domainmod.org">', SOFTWARE_TITLE, '</a>', '<a href="http://www.gnu.org/licenses/">', '</a>'); ?>
@@ -170,7 +170,7 @@ if (file_exists($full_filename)) {
             });
         });
 
-        // htmx tasks (see Layout::htmxTaskLink() and DomainQueue::processingNotice()). A real result carries the
+        // htmx tasks (see Layout::htmxTaskButton() and DomainQueue::processingNotice()). A real result carries the
         // X-DomainMOD-Result header. Anything else, such as the sign-in page or the page a failed check redirected to,
         // isn't swapped in, and a message says it didn't work instead. The restore gate's 503 (a restore or upgrade) and
         // database-conflict 409 carry X-DomainMOD-Refused (see _includes/restore-gate.inc.php) and say why in plain text,

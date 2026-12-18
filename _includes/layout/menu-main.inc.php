@@ -187,6 +187,16 @@
                         <p><?php echo _('Segments') ?></p>
                     </a>
                 </li>
+                <?php
+                // The Marketplaces list comes with the 5.01.0 update (see DomainMOD\DomainInvesting)
+                if (DomainMOD\DomainInvesting::isAvailable()) { ?>
+                <li class="nav-item">
+                    <a href="<?php echo $web_root; ?>/assets/marketplaces.php" class="nav-link<?php if ($slug == "assets-marketplaces" || $slug == "assets-add-marketplace" || $slug == "assets-edit-marketplace") echo " active"; ?>" aria-label="<?php echo _('Marketplaces'); ?>">
+                        <i class="nav-icon bi"></i>
+                        <p><?php echo _('Marketplaces') ?></p>
+                    </a>
+                </li>
+                <?php } ?>
                 <?php if (DomainMOD\Hosting::isAvailable()) { ?>
                 <li class="nav-header"><?php echo _('Hosting') ?></li>
                 <li class="nav-item">
@@ -325,11 +335,32 @@
                         <i class="nav-icon bi"></i>
                         <p><?php echo _('Security') ?></p>
                     </a>
-                </li>
+                </li><?php
+                // Only while an administrator allows calendar feeds (see DomainMOD\CalendarFeed::isAllowed())
+                if ($menu_calendar_feed ?? DomainMOD\CalendarFeed::isAllowed()) { ?>
+                <li class="nav-item">
+                    <a href="<?php echo $web_root; ?>/settings/calendar-feed/" class="nav-link<?php if ($slug == "settings-calendar-feed") echo " active"; ?>" aria-label="<?php echo _('Calendar Feed'); ?>">
+                        <i class="nav-icon bi"></i>
+                        <p><?php echo _('Calendar Feed') ?></p>
+                    </a>
+                </li><?php
+                }
+                // Once the database update adds notifications (DomainMOD\Notify)
+                if ($menu_notifications ?? DomainMOD\Notify::isAvailable()) { ?>
+                <li class="nav-item">
+                    <a href="<?php echo $web_root; ?>/settings/notifications/" class="nav-link<?php if ($slug == "settings-notifications-main" || $slug == "settings-notifications-add" || $slug == "settings-notifications-edit") echo " active"; ?>" aria-label="<?php echo _('Notifications'); ?>">
+                        <i class="nav-icon bi"></i>
+                        <p><?php echo _('Notifications') ?></p>
+                    </a>
+                </li><?php
+                } ?>
             </ul>
         </li>
         <?php
         // Maintenance has the fee and rate updates. Read-only users can't run them, so they don't get the section at all.
+        // Each entry runs its update with one click, as a button posting the session's security token (following a link
+        // never runs an action), drawn like the menu's links, as the SSO sign-out entry is. The button stays a direct
+        // child of its menu item, with its form beside it (the form attribute), so Filter the Menu still finds it.
         if (($_SESSION['s_read_only'] ?? '') != '1') {
             $menu_maintenance_open = $software_section == "maintenance"; ?>
         <li class="nav-item domainmod-menu-parent<?php if ($menu_maintenance_open) echo " menu-open"; ?>">
@@ -342,30 +373,34 @@
             </button>
             <ul class="nav nav-treeview" id="menu-maintenance">
                 <li class="nav-item">
-                    <a href="<?php echo $web_root; ?>/maintenance/update-domain-fees.php?<?php echo (new DomainMOD\Csrf())->query(); ?>" class="nav-link" aria-label="<?php echo _('Update Domain Fees'); ?>">
+                    <button type="submit" form="domainmod-menu-update-domain-fees" class="nav-link w-100 text-start border-0 bg-transparent" aria-label="<?php echo _('Update Domain Fees'); ?>">
                         <i class="nav-icon bi"></i>
                         <p><?php echo _('Update Domain Fees') ?></p>
-                    </a>
+                    </button>
+                    <form method="post" action="<?php echo $web_root; ?>/maintenance/update-domain-fees.php" id="domainmod-menu-update-domain-fees" class="d-none"><?php echo (new DomainMOD\Csrf())->field(); ?></form>
                 </li>
                 <?php if (DomainMOD\Hosting::isAvailable()) { ?>
                 <li class="nav-item">
-                    <a href="<?php echo $web_root; ?>/maintenance/update-hosting-fees.php?<?php echo (new DomainMOD\Csrf())->query(); ?>" class="nav-link" aria-label="<?php echo _('Update Hosting Fees'); ?>">
+                    <button type="submit" form="domainmod-menu-update-hosting-fees" class="nav-link w-100 text-start border-0 bg-transparent" aria-label="<?php echo _('Update Hosting Fees'); ?>">
                         <i class="nav-icon bi"></i>
                         <p><?php echo _('Update Hosting Fees') ?></p>
-                    </a>
+                    </button>
+                    <form method="post" action="<?php echo $web_root; ?>/maintenance/update-hosting-fees.php" id="domainmod-menu-update-hosting-fees" class="d-none"><?php echo (new DomainMOD\Csrf())->field(); ?></form>
                 </li>
                 <?php } ?>
                 <li class="nav-item">
-                    <a href="<?php echo $web_root; ?>/maintenance/update-ssl-fees.php?<?php echo (new DomainMOD\Csrf())->query(); ?>" class="nav-link" aria-label="<?php echo _('Update SSL Fees'); ?>">
+                    <button type="submit" form="domainmod-menu-update-ssl-fees" class="nav-link w-100 text-start border-0 bg-transparent" aria-label="<?php echo _('Update SSL Fees'); ?>">
                         <i class="nav-icon bi"></i>
                         <p><?php echo _('Update SSL Fees') ?></p>
-                    </a>
+                    </button>
+                    <form method="post" action="<?php echo $web_root; ?>/maintenance/update-ssl-fees.php" id="domainmod-menu-update-ssl-fees" class="d-none"><?php echo (new DomainMOD\Csrf())->field(); ?></form>
                 </li>
                 <li class="nav-item">
-                    <a href="<?php echo $web_root; ?>/maintenance/update-conversions.php?<?php echo (new DomainMOD\Csrf())->query(); ?>" class="nav-link" aria-label="<?php echo _('Update Conversion Rates'); ?>">
+                    <button type="submit" form="domainmod-menu-update-conversions" class="nav-link w-100 text-start border-0 bg-transparent" aria-label="<?php echo _('Update Conversion Rates'); ?>">
                         <i class="nav-icon bi"></i>
                         <p><?php echo _('Update Conversion Rates') ?></p>
-                    </a>
+                    </button>
+                    <form method="post" action="<?php echo $web_root; ?>/maintenance/update-conversions.php" id="domainmod-menu-update-conversions" class="d-none"><?php echo (new DomainMOD\Csrf())->field(); ?></form>
                 </li>
             </ul>
         </li>
@@ -404,6 +439,31 @@
                         <a href="<?php echo $web_root; ?>/admin/sso/" class="nav-link<?php if ($slug == "admin-sso") echo " active"; ?>" aria-label="<?php echo _('Single Sign-On'); ?>">
                             <i class="nav-icon bi"></i>
                             <p><?php echo _('Single Sign-On') ?></p>
+                        </a>
+                    </li>
+                    <?php
+                    // Once the database update adds notifications (DomainMOD\Notify)
+                    if ($menu_notifications ?? DomainMOD\Notify::isAvailable()) { ?>
+                    <li class="nav-item">
+                        <a href="<?php echo $web_root; ?>/admin/notifications/" class="nav-link<?php if ($slug == "admin-notifications-main" || $slug == "admin-notifications-add" || $slug == "admin-notifications-edit") echo " active"; ?>" aria-label="<?php echo _('Notifications'); ?>">
+                            <i class="nav-icon bi"></i>
+                            <p><?php echo _('Notifications') ?></p>
+                        </a>
+                    </li>
+                    <?php }
+                    // Once the database update adds For Sale publishing (DomainMOD\ForSalePublish)
+                    if (DomainMOD\ForSalePublish::isAvailable()) { ?>
+                    <li class="nav-item">
+                        <a href="<?php echo $web_root; ?>/admin/for-sale-publish/" class="nav-link<?php if ($slug == "admin-for-sale-publish") echo " active"; ?>" aria-label="<?php echo _('For Sale Publishing'); ?>">
+                            <i class="nav-icon bi"></i>
+                            <p><?php echo _('For Sale Publishing') ?></p>
+                        </a>
+                    </li>
+                    <?php } ?>
+                    <li class="nav-item">
+                        <a href="<?php echo $web_root; ?>/admin/sign-in-log/" class="nav-link<?php if ($slug == "admin-sign-in-log") echo " active"; ?>" aria-label="<?php echo _('Sign-In Log'); ?>">
+                            <i class="nav-icon bi"></i>
+                            <p><?php echo _('Sign-In Log') ?></p>
                         </a>
                     </li>
                     <li class="nav-item">
@@ -501,7 +561,7 @@
                     </a>
                 </li>
                 <li class="nav-item">
-                    <a href="https://domainmod.org/support/" class="nav-link" aria-label="<?php echo _('Support'); ?>">
+                    <a href="https://domainmod.org/support/" referrerpolicy="no-referrer" class="nav-link" aria-label="<?php echo _('Support'); ?>">
                         <i class="nav-icon bi bi-life-preserver"></i>
                         <p>
                             <?php echo _('Support'); ?>
@@ -509,16 +569,24 @@
                     </a>
                 </li>
                 <li class="nav-item">
-                    <a href="https://domainmod.org/news/" class="nav-link" aria-label="<?php echo _('News'); ?>">
+                    <a href="https://domainmod.org/news/" referrerpolicy="no-referrer" class="nav-link" aria-label="<?php echo _('News'); ?>">
                         <i class="nav-icon bi bi-newspaper"></i>
                         <p>
                             <?php echo _('News'); ?>
                         </p>
                     </a>
                 </li>
+                <li class="nav-item">
+                    <a href="https://domainmod.org/subscribe/" referrerpolicy="no-referrer" class="nav-link" aria-label="<?php echo _('Get Updates'); ?>">
+                        <i class="nav-icon bi bi-envelope-fill"></i>
+                        <p>
+                            <?php echo _('Get Updates'); ?>
+                        </p>
+                    </a>
+                </li>
 <?php /* ?>
                 <li class="nav-item">
-                    <a href="https://domainmod.org/contribute/" class="nav-link" aria-label="<?php echo _('Contribute'); ?>">
+                    <a href="https://domainmod.org/contribute/" referrerpolicy="no-referrer" class="nav-link" aria-label="<?php echo _('Contribute'); ?>">
                         <i class="nav-icon bi bi-hand-thumbs-up-fill"></i>
                         <p>
                             <?php echo _('Contribute'); ?>
@@ -529,9 +597,8 @@
             </ul>
         </li>
         <li class="nav-item"><?php
-            // An SSO session with "Also Sign Out of" signs out with a POST carrying the session's token, so another site's
-            // link can't sign anyone out of the provider (see logout.php)
-            if (!empty($_SESSION['s_sso_id_token'])) { ?>
+            // Signing out is a POST carrying the session's token, so following a link (or another site's) never signs
+            // anyone out (see logout.php) ?>
             <form method="post" action="<?php echo $web_root; ?>/logout.php" class="m-0">
                 <?php echo (new DomainMOD\Csrf())->field(); ?>
                 <button type="submit" class="nav-link w-100 text-start border-0 bg-transparent" aria-label="<?php echo _('Logout'); ?>">
@@ -540,15 +607,7 @@
                         <?php echo _('Logout'); ?>
                     </p>
                 </button>
-            </form><?php
-            } else { ?>
-            <a href="<?php echo $web_root; ?>/logout.php" class="nav-link" aria-label="<?php echo _('Logout'); ?>">
-                <i class="nav-icon bi bi-box-arrow-right"></i>
-                <p>
-                    <?php echo _('Logout'); ?>
-                </p>
-            </a><?php
-            } ?>
+            </form>
         </li>
     </ul>
 </nav>

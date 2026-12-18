@@ -60,10 +60,13 @@ class ReportTypesTest extends TestCase
 
     public function testEachGroupListsItsPagesInTheUsualOrder()
     {
-        foreach (self::MENU_GROUPS as $group) {
+        foreach (array('fees', 'atrisk') as $group) {
             $this->assertSame(array('domains', 'hosting', 'ssl'), ReportTypes::types($group, true), $group);
             $this->assertSame(array('domains', 'ssl'), ReportTypes::types($group, false), $group);
         }
+        // Upcoming Renewals starts with the All Renewals report, as the cost reports start with All Costs
+        $this->assertSame(array('all', 'domains', 'hosting', 'ssl'), ReportTypes::types('renewals', true));
+        $this->assertSame(array('all', 'domains', 'ssl'), ReportTypes::types('renewals', false));
         $this->assertSame(array('all', 'domains', 'hosting', 'ssl'), ReportTypes::types('costs', true));
         $this->assertSame(array('all', 'domains', 'ssl'), ReportTypes::types('costs', false));
         $this->assertSame(array(), ReportTypes::types('sales', true));
@@ -158,11 +161,40 @@ class ReportTypesTest extends TestCase
         $html = (new Layout())->reportTypeSwitch('renewals', 'hosting', array('days' => 60), true);
 
         $this->assertStringContainsString('role="group" aria-label="Show"', $html);
-        $this->assertSame(3, substr_count($html, '<a href="'));
+        $this->assertSame(4, substr_count($html, '<a href="'));
+        $this->assertStringContainsString('<a href="' . WEB_ROOT . '/reporting/upcoming-renewals.php?days=60" class="btn btn-sm btn-outline-secondary">All</a>', $html);
+        $this->assertLessThan(strpos($html, '>Domains<'), strpos($html, '>All<'));
         $this->assertStringContainsString('<a href="' . WEB_ROOT . '/reporting/domains/upcoming-renewals.php?days=60" class="btn btn-sm btn-outline-secondary">Domains</a>', $html);
         $this->assertStringContainsString('<a href="' . WEB_ROOT . '/reporting/hosting/upcoming-renewals.php?days=60" class="btn btn-sm btn-danger active" aria-current="true">Hosting Services</a>', $html);
         $this->assertStringContainsString('<a href="' . WEB_ROOT . '/reporting/ssl/upcoming-renewals.php?days=60" class="btn btn-sm btn-outline-secondary">SSL Certificates</a>', $html);
         $this->assertLessThan(strpos($html, 'SSL Certificates'), strpos($html, 'Hosting Services'));
+    }
+
+    // The All Renewals report (Greg's choices, 2026-12-04): first in the Upcoming Renewals group, with its own title, and
+    // the window carried to and from it like any other type's
+    public function testTheAllRenewalsReportCarriesTheWindowBothWays()
+    {
+        $this->assertSame('/reporting/upcoming-renewals.php', ReportTypes::GROUPS['renewals']['all']);
+        $this->assertSame('All Renewals Report', ReportTypes::title('renewals', 'all'));
+        foreach (array('domains', 'hosting', 'ssl') as $type) {
+            $this->assertSame(ReportTypes::GROUPS['renewals'][$type] . '?days=30', ReportTypes::url('renewals', 'all', $type, array('days' => 30)), $type);
+            $this->assertSame('/reporting/upcoming-renewals.php?days=60', ReportTypes::url('renewals', $type, 'all', array('days' => 60)), $type);
+        }
+        $this->assertSame('/reporting/upcoming-renewals.php?days=90', ReportTypes::url('renewals', 'all', 'all', array('days' => 90)));
+        $this->assertSame(array(
+            array('/reporting/upcoming-renewals.php', 'All', 'All Renewals Report', 'bi-layers'),
+            array('/reporting/domains/upcoming-renewals.php', 'Domains', 'Domain Renewals Report', 'bi-globe2'),
+            array('/reporting/ssl/upcoming-renewals.php', 'SSL Certificates', 'SSL Renewals Report', 'bi-lock')),
+            ReportTypes::menu('renewals', false));
+        $this->assertSame(4, count(ReportTypes::menu('renewals', true)));
+        // The Renewal Calendar's card keeps its links: All once, then each type
+        $this->assertSame(array('/reporting/renewal-calendar.php?show=all', '/reporting/renewal-calendar.php?show=domains',
+            '/reporting/renewal-calendar.php?show=hosting', '/reporting/renewal-calendar.php?show=ssl'),
+            array_column(ReportTypes::calendarMenu(true), 0));
+        $html = (new Layout())->reportTypeSwitch('renewals', 'all', array('days' => 30), false);
+        $this->assertSame(3, substr_count($html, '<a href="'), 'All, Domains, and SSL Certificates before the hosting tables');
+        $this->assertStringContainsString('<a href="' . WEB_ROOT . '/reporting/upcoming-renewals.php?days=30" class="btn btn-sm btn-danger active" aria-current="true">All</a>', $html);
+        $this->assertStringContainsString('<a href="' . WEB_ROOT . '/reporting/ssl/upcoming-renewals.php?days=30" class="btn btn-sm btn-outline-secondary">SSL Certificates</a>', $html);
     }
 
     public function testTheSwitchEscapesItsLinksAndLeavesOutHostingBeforeTheTables()
@@ -256,17 +288,18 @@ class ReportTypesTest extends TestCase
         $this->assertStringContainsString('/history/', file_get_contents($root . '/_includes/layout/menu-main.inc.php'));
     }
 
-    // Every cost report is in the Reporting page's Costs section (Greg's choice, 2026-11-26), last on the page after
-    // Needs Attention and Renewals (Greg's choice, 2026-11-27, so what needs action comes first): Total Costs, the fees
-    // report, and the price comparisons, each as a menu card. Renewals holds two menu cards, and Needs Attention holds
-    // At-Risk Renewals' menu card and the Potential Problems tile.
+    // Every cost report is in the Reporting page's Costs section (Greg's choice, 2026-11-26), after Needs Attention and
+    // Renewals (Greg's choice, 2026-11-27, so what needs action comes first): Total Costs, the fees report, and the price
+    // comparisons, each as a menu card. Domain Investing comes last (Greg's choice, 2026-12-06), with the Domains for
+    // Sale, Profit and Loss, and Renew or Drop tiles. Renewals holds two menu cards, and Needs Attention holds At-Risk
+    // Renewals' menu card and the Potential Problems tile.
     public function testTheReportingPageGroupsEveryCostReportUnderCosts(): void
     {
         $source = file_get_contents(dirname(__DIR__, 2) . '/reporting/index.php');
         preg_match_all('~<h2 class="h5[^"]*"><\?php echo _\(\'([^\']+)\'\); \?></h2>~', $source, $matches);
-        $this->assertSame(array('Needs Attention', 'Renewals', 'Costs'), $matches[1]);
+        $this->assertSame(array('Needs Attention', 'Renewals', 'Costs', 'Domain Investing'), $matches[1]);
         $start = strpos($source, "_('Costs'); ?></h2>");
-        $costs = substr($source, $start);
+        $costs = substr($source, $start, strpos($source, "_('Domain Investing'); ?></h2>") - $start);
         $last = -1;
         foreach (array("->landingLinks(_('Total Costs')", "->landingLinks(_('Registrar and Provider Fees')",
             "->landingLinks(_('Price Comparisons')") as $item) {
@@ -277,7 +310,20 @@ class ReportTypesTest extends TestCase
         }
         $this->assertSame(3, substr_count($costs, '->landingLinks('));
         $this->assertSame(1, substr_count($costs, "->landingLinks(_('Total Costs'), _('By category, IP address, month, owner, and more'), \$with_figures(DomainMOD\\ReportTypes::menu('costs', \$hosting_available),"));
+        // and no tiles: Domains for Sale, Profit and Loss, and Renew or Drop (all from 5.01.0) are Domain Investing's, in
+        // that order, and the section is drawn only when any of those tiles is there
         $this->assertSame(0, substr_count($costs, '->landingTile('));
+        $investing = substr($source, strpos($source, "_('Domain Investing'); ?></h2>"));
+        $this->assertSame(3, substr_count($investing, '->landingTile('));
+        $this->assertSame(0, substr_count($investing, '->landingLinks('));
+        $for_sale = strpos($investing, "->landingTile('/domains/for-sale.php', _('Domains for Sale')");
+        $this->assertNotFalse($for_sale);
+        $profit_loss = strpos($investing, "->landingTile('/reporting/domains/profit-loss.php', _('Profit and Loss')");
+        $this->assertGreaterThan($for_sale, $profit_loss);
+        $this->assertGreaterThan($profit_loss, strpos($investing, "->landingTile('/domains/renew-or-drop.php?days='"));
+        // Renew or Drop's line counts the undecided domains, in the singular or the plural
+        $this->assertStringContainsString("ngettext('%1\$s undecided domain, overdue or due in the next %2\$s days', '%1\$s undecided domains, overdue or due in the next %2\$s days', \$undecided_count)", $investing);
+        $this->assertStringContainsString("if (\$for_sale_count !== null || \$profit_loss !== null || \$undecided_count !== null) { ?>\n<h2 class=\"h5 mt-4 mb-3\"><?php echo _('Domain Investing'); ?></h2>", $source);
         $start = strpos($source, "_('Needs Attention'); ?></h2>");
         $attention = substr($source, $start, strpos($source, "_('Renewals'); ?></h2>") - $start);
         $this->assertSame(1, substr_count($attention, "->landingLinks(_('At-Risk Renewals')"));

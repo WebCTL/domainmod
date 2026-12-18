@@ -63,6 +63,8 @@ $state = $two_factor_available ? $two_factor->getState($user_id) : false;
 // one every write below is tied to), so a change made in another session meanwhile always wins
 if ($two_factor_available && (!$state || !hash_equals((string) $state['stamp'], (string) ($_SESSION['s_two_factor_stamp'] ?? '')))) {
 
+    // Recorded in the Sign-in Log once, with the reason, as System::authCheck() records it
+    DomainMOD\SignInLog::sessionEnded($pdo);
     header('Location: ' . WEB_ROOT . '/logout.php');
     exit;
 
@@ -572,13 +574,18 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && !$changing_password) {
 
     } elseif ($action === 'forget_devices') {
 
-        if ($two_factor->forgetDevices($user_id, $session_hash, $state['stamp'], $_SESSION) === false) {
+        // The user's own cookie goes, and the old shared one only if it held one of their devices (see
+        // forgetDevicesWithCookies()), so other users' cookies stay
+        $forgotten = $two_factor->forgetDevicesWithCookies($user_id, $session_hash, $state['stamp'], $_SESSION, $_COOKIE, $now);
+        if ($forgotten === false) {
             $_SESSION['s_message_danger'] .= _('Your account changed while this was being saved. Please try again.') . '<BR>';
             header('Location: index.php');
             exit;
         }
-        setcookie(DomainMOD\TwoFactor::deviceCookieName(), '', array('expires' => 1,
-            'path' => DomainMOD\TwoFactor::deviceCookiePath(), 'secure' => true, 'httponly' => true, 'samesite' => 'Lax'));
+        foreach ($forgotten['delete'] as $device_cookie) {
+            setcookie($device_cookie, '', array('expires' => 1,
+                'path' => DomainMOD\TwoFactor::deviceCookiePath(), 'secure' => true, 'httponly' => true, 'samesite' => 'Lax'));
+        }
         // The delete only runs while the account still matches the session, so it says so if any are left
         if ($two_factor->countDevices($user_id, $state['stamp'], $now) === 0) {
             $_SESSION['s_message_success'] .= _('Every remembered device has been forgotten.') . '<BR>';
@@ -878,7 +885,11 @@ if ($no_password) {
 
         echo $form->showFormTop('<div class="domainmod-form mb-5">');
         ob_start();
-        echo '<p class="domainmod-span-all">' . _('Devices you chose to remember skip the code step for 30 days. This makes every one of them ask for a code again.') . '</p>';
+        echo '<p class="domainmod-span-all">'
+            // TRANSLATORS: %s is a number of days
+            . sprintf(ngettext('Devices you chose to remember skip the code step for %s day. This makes every one of them ask for a code again.',
+                'Devices you chose to remember skip the code step for %s days. This makes every one of them ask for a code again.', DomainMOD\TwoFactor::REMEMBER_DAYS),
+                DomainMOD\TwoFactor::REMEMBER_DAYS) . '</p>';
         echo $form->showInputHidden('action', 'forget_devices');
         echo $layout->formSection(_('Remembered Devices'), 'devices', ob_get_clean());
         echo $form->showSubmitButton(_('Forget All Devices'), '', '');
@@ -898,6 +909,59 @@ if ($no_password) {
         echo $form->showFormBottom('</div>');
 
     }
+
+}
+
+/*
+ * Recent Sign-In Activity: the user's own last 10 rows of the Sign-In Log (see DomainMOD\SignInLogList::recentFor()),
+ * with the same labels as the administrators' page. Rows without a user never show. A password session doesn't see it
+ * while the account has sign-in steps left (read live) or the sign-in checks are running, so someone with only the
+ * password can't read the account's history here. Hidden on the demo and before the database update, and a failed read
+ * hides the card rather than the page.
+ */
+$recent_rows = array();
+$recent_steps_left = !$sso_session && (($two_factor_available && $steps) || ($_SESSION['s_running_login_checks'] ?? '') == '1');
+if (!$recent_steps_left && !DomainMOD\SignInLog::isOff() && DomainMOD\SignInLog::isAvailable($pdo)) {
+    try {
+        $recent_list = new DomainMOD\SignInLogList($pdo, $_SESSION['s_default_timezone'] ?? 'UTC');
+        $recent_rows = $recent_list->recentFor($user_id, 10);
+    } catch (Throwable $e) {
+        $recent_rows = array();
+    }
+}
+if ($recent_rows) {
+
+    $recent_password = !$no_password && (!is_array($sso_user) || DomainMOD\Sso::passwordAllowed($pdo, $sso_user));
+    // The table's scroll box (as the Offers table's, see DomainOffers::editSection()) takes keyboard focus, to scroll with
+    // the arrow keys, shows the theme's focus ring, and is named apart from its section
+    ob_start(); ?>
+    <div class="domainmod-span-all mb-3"><div class="domainmod-list-scroll" tabindex="0" role="region" aria-label="<?php echo htmlspecialchars(_('Recent Sign-Ins'), ENT_QUOTES, 'UTF-8'); ?>">
+        <table class="table table-sm table-striped mb-0">
+            <thead>
+            <tr>
+                <th scope="col"><?php echo _('Time'); ?></th>
+                <th scope="col"><?php echo _('Event'); ?></th>
+                <th scope="col"><?php echo _('IP Address'); ?></th>
+                <th scope="col"><?php echo _('Method'); ?></th>
+                <th scope="col"><?php echo _('Details'); ?></th>
+            </tr>
+            </thead>
+            <tbody>
+            <?php foreach ($recent_rows as $recent_row) {
+                // The administrators' page's cells without its User column
+                $recent_cells = $recent_list->cells($recent_row);
+                unset($recent_cells[2]); ?>
+                <tr>
+                    <?php foreach ($recent_cells as $recent_cell) { ?>
+                        <td><?php echo $recent_cell; ?></td>
+                    <?php } ?>
+                </tr>
+            <?php } ?>
+            </tbody>
+        </table>
+    </div></div>
+    <p class="domainmod-span-all mb-3"><?php echo $recent_password ? _("If you don't recognize one of these, change your password and tell an administrator.") : _("If you don't recognize one of these, tell an administrator."); ?></p><?php
+    echo '<div class="domainmod-form mb-5">' . $layout->formSection(_('Recent Sign-In Activity'), 'recent-sign-ins', ob_get_clean()) . '</div>';
 
 }
 ?>

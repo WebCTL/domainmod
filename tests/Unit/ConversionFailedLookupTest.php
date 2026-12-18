@@ -96,7 +96,7 @@ class ConversionFailedLookupTest extends TestCase
         $conversion = $this->conversion($pdo, array('CAD' => '1.38', 'EUR' => 0.92));
         $conversion->log->expects($this->never())->method('warning');
 
-        $this->assertSame('Conversion Rates updated<BR>', $conversion->updateRates('USD', 5));
+        $this->assertSame('Conversion Rates updated.<BR>', $conversion->updateRates('USD', 5));
         $this->assertSame(0, $conversion->skipped);
 
         $this->assertSame(array('1', '1.38', '0.92'), $pdo->savedRates);
@@ -156,7 +156,9 @@ class ConversionFailedLookupTest extends TestCase
     // A FakeDatabase that also takes bindParam(), as updateRates() uses, and keeps every rate it's asked to save.
     private static function database(array $answers)
     {
-        return new class($answers) extends FakeDatabase {
+        // The user's settings row, read before rates are saved (see Conversion::writeInCurrency()): USD, as the tests
+        // look up
+        return new class(array('FROM user_settings' => 'USD') + $answers) extends FakeDatabase {
             public $savedRates = array();
 
             public function bindParam($name, &$value, $type = null)

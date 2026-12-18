@@ -33,9 +33,10 @@ require_once DIR_ROOT . '/vendor/autoload.php';
  * until its last write, so it never installs into a database while a restore is replacing its tables, and two install
  * requests at once can't both pass the "already installed" check.
  */
-// Only the installer's last step can start the installation (see DomainMOD\Csrf), checked before waiting for the lock
+// Only the installer's last step can start the installation, with its form's POST (see DomainMOD\Csrf), checked before
+// waiting for the lock. Anything else, such as an old link, goes back to that step with nothing changed.
 $csrf = new DomainMOD\Csrf();
-$csrf->check(WEB_ROOT . '/install/');
+$csrf->checkPost(WEB_ROOT . '/install/ready/');
 // Only a session that has answered every installer step waits for the lock (the sign-in form's token passes the check
 // above too), so a request from anywhere else can't hold the gate. The "already installed" check stays under the lock.
 if (DomainMOD\System::installFirstMissingStep() !== '') {
@@ -98,6 +99,9 @@ $temp_task_scheduler_eight = _('Check Watch List');
 $temp_task_scheduler_ten = _('Refresh Domains');
 $temp_task_scheduler_eleven = _('Refresh SSL Certificates');
 $temp_task_scheduler_twelve = _('Find Missing SSL Certificates');
+$temp_task_scheduler_thirteen = _('Check Redirects');
+$temp_task_scheduler_fourteen = _('Send Notifications');
+$temp_task_scheduler_fifteen = _('Publish the For Sale Page');
 
 // System Settings
 $installation_language = DEFAULT_LANGUAGE ?? '';
@@ -266,6 +270,7 @@ try {
             `default_hosting_provider_account` INT(10) UNSIGNED NOT NULL DEFAULT '0',
             `default_hosting_type` INT(10) UNSIGNED NOT NULL DEFAULT '0',
             `expiration_emails` TINYINT(1) NOT NULL DEFAULT '0',
+            `expiration_email_day` DATE NOT NULL DEFAULT '1970-01-01',
             `number_of_domains` INT(5) NOT NULL DEFAULT '50',
             `number_of_ssl_certs` INT(5) NOT NULL DEFAULT '50',
             `number_of_hosting_services` INT(5) NOT NULL DEFAULT '50',
@@ -281,12 +286,22 @@ try {
             `display_domain_fee` TINYINT(1) NOT NULL DEFAULT '1',
             `display_domain_lock` TINYINT(1) NOT NULL DEFAULT '0',
             `display_domain_live_dns` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_health` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_for_sale` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_asking_price` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_min_offer` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_listed_on` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_offers` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_highest_offer` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_latest_offer` TINYINT(1) NOT NULL DEFAULT '0',
+            `display_domain_renewal_decision` TINYINT(1) NOT NULL DEFAULT '0',
             `display_ssl_owner` TINYINT(1) NOT NULL DEFAULT '1',
             `display_ssl_provider` TINYINT(1) NOT NULL DEFAULT '0',
             `display_ssl_account` TINYINT(1) NOT NULL DEFAULT '1',
             `display_ssl_domain` TINYINT(1) NOT NULL DEFAULT '1',
             `display_ssl_type` TINYINT(1) NOT NULL DEFAULT '1',
             `display_ssl_expiry_date` TINYINT(1) NOT NULL DEFAULT '1',
+            `display_ssl_order_expiry_date` TINYINT(1) NOT NULL DEFAULT '0',
             `display_ssl_ip` TINYINT(1) NOT NULL DEFAULT '0',
             `display_ssl_category` TINYINT(1) NOT NULL DEFAULT '0',
             `display_ssl_fee` TINYINT(1) NOT NULL DEFAULT '1',
@@ -304,7 +319,8 @@ try {
             `dark_mode` TINYINT(1) NOT NULL DEFAULT '2',
             `insert_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             `update_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
-            PRIMARY KEY  (`id`)
+            PRIMARY KEY  (`id`),
+            KEY `user_id` (`user_id`)
         ) ENGINE=InnoDB  DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci AUTO_INCREMENT=1");
 
    $stmt = $pdo->prepare("
@@ -663,6 +679,19 @@ try {
             `notes` LONGTEXT CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL,
             `autorenew` TINYINT(1) NOT NULL DEFAULT '0',
             `privacy` TINYINT(1) NOT NULL DEFAULT '0',
+            `for_sale` TINYINT(1) NOT NULL DEFAULT '0',
+            `asking_price` DECIMAL(12,2) NOT NULL DEFAULT '0.00',
+            `min_offer` DECIMAL(12,2) NOT NULL DEFAULT '0.00',
+            `sale_currency_id` INT(10) UNSIGNED NOT NULL DEFAULT '0',
+            `for_sale_date` DATE NOT NULL DEFAULT '1970-01-01',
+            `status_date` DATE NOT NULL DEFAULT '1970-01-01',
+            `status_revision` INT(10) UNSIGNED NOT NULL DEFAULT '0',
+            `renewal_decision` TINYINT(1) NOT NULL DEFAULT '0',
+            `renewal_decision_expiry` DATE NOT NULL DEFAULT '1970-01-01',
+            `renewal_decision_date` DATE NOT NULL DEFAULT '1970-01-01',
+            `redirect_url` VARCHAR(2048) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL DEFAULT '',
+            `redirect_type` TINYINT(1) UNSIGNED NOT NULL DEFAULT '0',
+            `redirect_revision` INT(10) UNSIGNED NOT NULL DEFAULT '0',
             `transfer_lock` TINYINT(1) UNSIGNED NOT NULL DEFAULT '0',
             `epp_status` VARCHAR(1000) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
             `epp_status_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
@@ -678,8 +707,18 @@ try {
             KEY `expiry_date` (`expiry_date`, `domain`),
             KEY `registrar_id` (`registrar_id`, `tld`),
             KEY `fee_id` (`fee_id`),
-            KEY `account_id` (`account_id`)
+            KEY `account_id` (`account_id`),
+            KEY `for_sale` (`for_sale`, `domain`),
+            KEY `renewal_decision` (`renewal_decision`, `renewal_decision_expiry`)
         ) ENGINE=InnoDB  DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci AUTO_INCREMENT=1");
+
+    // Domain investing: the Marketplaces list, seeded with Afternic and Sedo, each domain's listings, the offers log, and
+    // Profit and Loss's ledger (DomainMOD\DomainInvesting::tableSql(), which a unit test compares with the update block's)
+    $pdo->query(DomainMOD\DomainInvesting::tableSql('marketplaces'));
+    DomainMOD\DomainInvesting::seedMarketplaces($pdo, $timestamp);
+    $pdo->query(DomainMOD\DomainInvesting::tableSql('domain_listings'));
+    $pdo->query(DomainMOD\DomainInvesting::tableSql('domain_offers'));
+    $pdo->query(DomainMOD\DomainInvesting::tableSql('domain_transactions'));
 
     $pdo->query("
         CREATE TABLE IF NOT EXISTS `domain_hosting_services` (
@@ -802,6 +841,7 @@ try {
             `invalid_domain` TINYINT(1) NOT NULL DEFAULT '0',
             `message` VARCHAR(255) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
             `last_attempt` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
+            `last_error` VARCHAR(255) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
             `copied_to_history` TINYINT(1) NOT NULL DEFAULT '0',
             `created_by` INT(10) UNSIGNED NOT NULL DEFAULT '0',
             `insert_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
@@ -845,6 +885,7 @@ try {
             `ready_to_import` TINYINT(1) NOT NULL DEFAULT '0',
             `finished` TINYINT(1) NOT NULL DEFAULT '0',
             `last_attempt` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
+            `last_error` VARCHAR(255) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
             `copied_to_history` TINYINT(1) NOT NULL DEFAULT '0',
             `created_by` INT(10) UNSIGNED NOT NULL DEFAULT '0',
             `insert_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
@@ -1018,6 +1059,7 @@ try {
             `cat_id` INT(10) UNSIGNED NOT NULL,
             `name` VARCHAR(100) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL,
             `expiry_date` DATE NOT NULL DEFAULT '1970-01-01',
+            `order_expiry_date` DATE NOT NULL DEFAULT '1970-01-01',
             `fee_id` INT(10) UNSIGNED NOT NULL,
             `total_cost` DECIMAL(10,2) NOT NULL,
             `notes` LONGTEXT CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL,
@@ -1475,6 +1517,15 @@ try {
             `timezone` VARCHAR(50) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT 'UTC',
             `last_run` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             `last_duration` VARCHAR(255) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL,
+            `last_result` VARCHAR(20) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
+            `last_error` TEXT CHARACTER SET utf8 COLLATE utf8_unicode_ci NULL,
+            `failures` INT(10) UNSIGNED NOT NULL DEFAULT '0',
+            `failing_since` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
+            `last_success` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
+            `scheduled_for` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
+            `retries` TINYINT(3) UNSIGNED NOT NULL DEFAULT '0',
+            `attempt` VARCHAR(20) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
+            `attempt_started` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             `next_run` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             `sort_order` INT(4) NOT NULL DEFAULT '1',
             `is_running` TINYINT(1) NOT NULL DEFAULT '0',
@@ -1512,7 +1563,7 @@ try {
         INSERT INTO scheduler
         (`name`, description, `interval`, expression, slug, sort_order, is_running, active, insert_time)
          VALUES
-        (:temp_task_scheduler_four, '" . "<" . "em>Domains:" . "<" . "/em> Converts all domain entries to lowercase." . "<" . "BR>" . "<" . "BR> " . "<" . "em>TLDs:" . "<" . "/em> Updates all TLD entries in the database to ensure their accuracy." . "<" . "BR>" . "<" . "BR> " . "<" . "em>Segments:" . "<" . "/em> Compares the Segment data to the domain database and records the status of each domain. This keeps the Segment filtering data up-to-date and running smoothly." . "<" . "BR>" . "<" . "BR>" . "<" . "em>Fees:" . "<" . "/em> Cross-references the Domain, SSL Certificate, and fee tables, making sure that everything is accurate. It also deletes all unused fees.', 'Daily', '0 0 * * *', 'cleanup', '60', '0', '1', '" . $timestamp . "')");
+        (:temp_task_scheduler_four, '" . "<" . "em>Domains:" . "<" . "/em> Converts all domain entries to lowercase." . "<" . "BR>" . "<" . "BR> " . "<" . "em>TLDs:" . "<" . "/em> Updates all TLD entries in the database to ensure their accuracy." . "<" . "BR>" . "<" . "BR> " . "<" . "em>Segments:" . "<" . "/em> Compares the Segment data to the domain database and records the status of each domain. This keeps the Segment filtering data up-to-date and running smoothly." . "<" . "BR>" . "<" . "BR>" . "<" . "em>Fees:" . "<" . "/em> Cross-references the Domain, SSL Certificate, and fee tables, making sure that everything is accurate.', 'Daily', '0 0 * * *', 'cleanup', '60', '0', '1', '" . $timestamp . "')");
     $stmt->bindValue('temp_task_scheduler_four', $temp_task_scheduler_four, PDO::PARAM_STR);
     $stmt->execute();
 
@@ -1612,6 +1663,19 @@ try {
             KEY `next_due` (`next_due`)
         ) ENGINE=InnoDB  DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci");
 
+    // Redirect checks: each redirect domain's latest check (DomainMOD\RedirectCheck::tableSql())
+    $pdo->query(DomainMOD\RedirectCheck::tableSql());
+
+    // The Sign-in Log (DomainMOD\SignInLog::tableSql()) and the sign-in limits (DomainMOD\SignInLimit::tableSql())
+    $pdo->query(DomainMOD\SignInLog::tableSql());
+    $pdo->query(DomainMOD\SignInLimit::tableSql());
+    // The calendar feeds (DomainMOD\CalendarFeed::tableSql()), turned off until an administrator allows them
+    $pdo->query(DomainMOD\CalendarFeed::tableSql());
+    // The notification tables (DomainMOD\Notify::tableSql()), empty until someone adds a channel
+    foreach (DomainMOD\Notify::tableSql() as $notify_table_sql) $pdo->query($notify_table_sql);
+    // For Sale publishing's settings (DomainMOD\ForSalePublish::tableSql()), empty until an administrator sets it up
+    $pdo->query(DomainMOD\ForSalePublish::tableSql());
+
     // Live DNS: each domain's last live name servers, addresses, and mail servers (DomainMOD\LiveDns::tableSql(), which a
     // unit test compares with this)
     $pdo->query("
@@ -1708,7 +1772,7 @@ try {
         ('Dynadot', '0', '0', '0', '0', '0', '1', '0', '1', '1', '1', '1', '1', '1', 'API Key and API Secret: both are under Tools -> API in your Dynadot account. The same API Key works for both of Dynadot\'s APIs, so keep a saved API Key as it is and add the API Secret to this registrar account. With an API Secret saved, DomainMOD tries Dynadot\'s current API first. Without one, it uses Dynadot\'s legacy API, which Dynadot plans to retire, so add the secret soon. If you restrict API access by IP address at Dynadot, add this server\'s IP address to the allowed list. If a large list of domains doesn\'t finish importing, set up your cron job to run cron.php with PHP\'s command-line version, or paste your domains into the <strong>Domains to add</strong> field.', '" . $timestamp . "'),
         ('eNom', '1', '1', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', '', '" . $timestamp . "'),
         ('Fabulous', '1', '1', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', '', '" . $timestamp . "'),
-        ('Freenom', '1', '1', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', 'Freenom currently only gives API access to reseller accounts.', '" . $timestamp . "'),
+        ('Freenom', '1', '1', '0', '0', '0', '0', '0', '0', '1', '1', '1', '1', '1', 'Freenom\'s API has shut down, so Freenom domains can\'t be imported through it, and their details are updated from public RDAP and WHOIS data only.', '" . $timestamp . "'),
         ('Gandi', '0', '0', '0', '0', '0', '1', '0', '0', '1', '1', '1', '0', '1', 'Gandi does not currently allow the WHOIS privacy status of a domain to be retrieved via their API, so all domains added to the Domain Queue from a Gandi account will have their WHOIS privacy status set to No by default.', '" . $timestamp . "'),
         ('GoDaddy', '0', '0', '0', '0', '0', '1', '0', '0', '1', '1', '1', '1', '1', 'API Key: a Personal Access Token from developer.godaddy.com/personal-access-token with the domains.domain:read permission, and leave the API Secret blank. A classic API key and secret also still work until GoDaddy retires them. GoDaddy limits API access to accounts it considers eligible (at times only accounts with at least 10 domains or a Discount Domain Club membership), and if it refuses the requests, domains added to the Domain Queue stay at Pending.', '" . $timestamp . "'),
         ('Internet.bs', '0', '0', '0', '0', '0', '1', '1', '0', '1', '1', '1', '1', '1', '', '" . $timestamp . "'),
@@ -1718,7 +1782,7 @@ try {
         ('NameSilo', '0', '0', '0', '0', '0', '1', '0', '0', '1', '1', '1', '1', '1', 'NameSilo\'s domains have 6 possible statuses: Active, Expired (grace period), Expired (restore period), Expired (pending delete), Inactive, and Pending Outbound Transfer<BR><BR>When retrieving your list of domains via the API, <STRONG>Inactive</STRONG> domains are not returned.<BR><BR>When retrieving the details of a specific domain via the API, <STRONG>Inactive</STRONG> and <STRONG>Expired (pending delete)</STRONG> domains will not return any data.', '" . $timestamp . "'),
         ('OpenSRS', '1', '0', '0', '0', '0', '1', '0', '1', '1', '1', '1', '1', '1', '', '" . $timestamp . "'),
         ('OVH', '0', '0', '1', '0', '0', '1', '1', '0', '1', '1', '1', '1', '1', 'API Key: your OVH Application Key. API Secret: your Application Secret. Account ID: your Consumer Key. Create all three on the key page for your OVH region (Europe: https://eu.api.ovh.com/createToken/, Canada: https://ca.api.ovh.com/createToken/, US: https://api.us.ovhcloud.com/createToken/) with two read-only rights, GET /domain and GET /domain/*.', '" . $timestamp . "'),
-        ('Porkbun', '0', '0', '0', '0', '0', '1', '1', '0', '1', '1', '1', '1', '1', 'When retrieving your list of domains from Porkbun, the current limit is 1,000 domains. If you have more than this you should export the full list of domains from Porkbun and paste it into the <strong>Domains to add</strong> field when adding domains via the Domain Queue.', '" . $timestamp . "'),
+        ('Porkbun', '0', '0', '0', '0', '0', '1', '1', '0', '1', '1', '1', '1', '1', '', '" . $timestamp . "'),
         ('ResellerClub', '0', '0', '0', '1', '0', '1', '0', '0', '0', '1', '1', '1', '0', 'ResellerClub does not allow users to retrieve a list of their domains via the API, nor do they return the Auto Renewal status when retrieving the details of a domain. All domains imported via the API will have their Auto Renewal status set to No by default.', '" . $timestamp . "'),
         ('SiteHost', '0', '0', '1', '0', '0', '1', '0', '0', '1', '1', '1', '1', '1', 'Account ID: your SiteHost Account ID, shown on your SiteHost invoices. API Key: a key from the SiteHost Control Panel (API module) with access to Domains (SRS). SiteHost prices are in NZD.', '" . $timestamp . "'),
         ('Cloudflare', '1', '0', '1', '0', '0', '1', '0', '0', '1', '1', '1', '1', '1', 'Username: your Cloudflare account email address (required with a Global API Key; with an API Token it can be any name for this account). Account ID: shown on your Cloudflare dashboard. API Key: an API Token with read access to Registrar domains and Zone Read access (for name servers), or your Global API Key.', '" . $timestamp . "'),
@@ -1793,6 +1857,7 @@ try {
             `source` VARCHAR(20) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
             `user_id` INT(10) UNSIGNED NOT NULL DEFAULT '0',
             `changed_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
+            `notified_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             PRIMARY KEY  (`id`),
             UNIQUE KEY `operation_item` (`operation_id`, `item_type`, `item_id`, `field`, `change_type`),
             KEY `item` (`item_type`, `item_id`, `id`),
@@ -1800,7 +1865,8 @@ try {
             KEY `changed_time` (`changed_time`, `id`),
             KEY `source` (`source`, `changed_time`),
             KEY `user_id` (`user_id`, `changed_time`),
-            KEY `field` (`field`, `changed_time`)
+            KEY `field` (`field`, `changed_time`),
+            KEY `notified_time` (`notified_time`, `id`)
         ) ENGINE=InnoDB  DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci AUTO_INCREMENT=1");
 
     /*
@@ -1902,6 +1968,36 @@ try {
     $stmt->bindValue('next_run', $schedule->getNextRun('*/10 * * * *', 'UTC'), PDO::PARAM_STR);
     $stmt->bindValue('temp_task_description_twelve', DomainMOD\SslFind::TASK_DESCRIPTION, PDO::PARAM_STR);
     $stmt->execute();
+    // Check Redirects is on, since it only contacts the sites of domains set up as redirects (see DomainMOD\RedirectCheck)
+    $stmt = $pdo->prepare("
+        INSERT INTO scheduler
+        (`name`, description, `interval`, expression, slug, sort_order, is_running, active, next_run, insert_time)
+         VALUES
+        (:temp_task_scheduler_thirteen, :temp_task_description_thirteen, 'Every 10 Minutes', '*/10 * * * *', 'redirect-check', '135', '0', '1', :next_run, '" . $timestamp . "')");
+    $stmt->bindValue('temp_task_scheduler_thirteen', $temp_task_scheduler_thirteen, PDO::PARAM_STR);
+    $stmt->bindValue('next_run', $schedule->getNextRun('*/10 * * * *', 'UTC'), PDO::PARAM_STR);
+    $stmt->bindValue('temp_task_description_thirteen', DomainMOD\RedirectCheck::TASK_DESCRIPTION, PDO::PARAM_STR);
+    $stmt->execute();
+
+    $stmt = $pdo->prepare("
+        INSERT INTO scheduler
+        (`name`, description, `interval`, expression, slug, sort_order, is_running, active, next_run, insert_time)
+         VALUES
+        (:temp_task_scheduler_fourteen, :temp_task_description_fourteen, 'Every 10 Minutes', '*/10 * * * *', 'notifications', '140', '0', '1', :next_run, '" . $timestamp . "')");
+    $stmt->bindValue('temp_task_scheduler_fourteen', $temp_task_scheduler_fourteen, PDO::PARAM_STR);
+    $stmt->bindValue('next_run', $schedule->getNextRun('*/10 * * * *', 'UTC'), PDO::PARAM_STR);
+    $stmt->bindValue('temp_task_description_fourteen', DomainMOD\Notify::TASK_DESCRIPTION, PDO::PARAM_STR);
+    $stmt->execute();
+
+    $stmt = $pdo->prepare("
+        INSERT INTO scheduler
+        (`name`, description, `interval`, expression, slug, sort_order, is_running, active, next_run, insert_time)
+         VALUES
+        (:temp_task_scheduler_fifteen, :temp_task_description_fifteen, 'Every 10 Minutes', '*/10 * * * *', 'publish-for-sale', '145', '0', '1', :next_run, '" . $timestamp . "')");
+    $stmt->bindValue('temp_task_scheduler_fifteen', $temp_task_scheduler_fifteen, PDO::PARAM_STR);
+    $stmt->bindValue('next_run', $schedule->getNextRun('*/10 * * * *', 'UTC'), PDO::PARAM_STR);
+    $stmt->bindValue('temp_task_description_fifteen', DomainMOD\ForSalePublish::TASK_DESCRIPTION, PDO::PARAM_STR);
+    $stmt->execute();
 
 
     $pdo->query("
@@ -1913,6 +2009,7 @@ try {
             `latest_version` VARCHAR(12) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
             `latest_version_checked` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             `cron_last_run` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
+            `cron_raise_paused_until` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             `email_address` VARCHAR(100) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL,
             `default_category_domains` INT(10) UNSIGNED NOT NULL DEFAULT '0',
             `default_category_ssl` INT(10) UNSIGNED NOT NULL DEFAULT '0',
@@ -1951,11 +2048,25 @@ try {
             `ssl_find_suggestion` TINYINT(1) NOT NULL DEFAULT '0',
             `mfa_key_suggestion` TINYINT(1) NOT NULL DEFAULT '1',
             `dynadot_secret_suggestion` TINYINT(1) NOT NULL DEFAULT '1',
+            `sign_in_log_days` INT(10) UNSIGNED NOT NULL DEFAULT '90',
+            `sign_in_limit_key` CHAR(64) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL DEFAULT '',
             `insert_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             `update_time` DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00',
             `current_key_fingerprint` VARCHAR(64) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
             `key_history` TEXT CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL,
             `password_sign_in_admins_only` TINYINT(1) NOT NULL DEFAULT '0',
+            `health_checks` VARCHAR(100) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT 'renewal,lock,registry,dns,ssl,refresh,redirect',
+            `for_sale_title` VARCHAR(100) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
+            `for_sale_intro` VARCHAR(1000) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
+            `for_sale_contact` VARCHAR(255) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
+            `for_sale_language` VARCHAR(50) CHARACTER SET utf8 COLLATE utf8_unicode_ci NOT NULL DEFAULT '',
+            `record_renewals` TINYINT(1) NOT NULL DEFAULT '1',
+            `allow_calendar_feeds` TINYINT(1) NOT NULL DEFAULT '0',
+            `notify_fanout_batch` SMALLINT UNSIGNED NOT NULL DEFAULT '500',
+            `notify_housekeeping_batch` SMALLINT UNSIGNED NOT NULL DEFAULT '5000',
+            `notify_stuck_history_id` INT(10) UNSIGNED NOT NULL DEFAULT '0',
+            `notify_stuck_attempts` TINYINT UNSIGNED NOT NULL DEFAULT '0',
+            `notify_run_count` INT(10) UNSIGNED NOT NULL DEFAULT '0',
             PRIMARY KEY  (`id`)
         ) ENGINE=InnoDB  DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci AUTO_INCREMENT=1");
 
@@ -1996,9 +2107,11 @@ try {
 
     $stmt = $pdo->prepare("
         INSERT INTO `settings`
-        (`full_url`, `db_version`, `email_address`, `current_key_fingerprint`, `key_history`, `insert_time`)
+        (`full_url`, `db_version`, `email_address`, `current_key_fingerprint`, `key_history`, `sign_in_limit_key`, `insert_time`)
         VALUES
-        (:full_url, :software_version, :new_system_email, :current_key_fingerprint, :key_history, :timestamp)");
+        (:full_url, :software_version, :new_system_email, :current_key_fingerprint, :key_history, :sign_in_limit_key, :timestamp)");
+    // The sign-in limits' keying secret (see DomainMOD\SignInLimit)
+    $stmt->bindValue('sign_in_limit_key', bin2hex(random_bytes(32)), PDO::PARAM_STR);
     $stmt->bindValue('current_key_fingerprint', $key_state['current'], PDO::PARAM_STR);
     $stmt->bindValue('key_history', DomainMOD\KeyState::encodeHistory($key_state['history']), PDO::PARAM_STR);
     $stmt->bindValue('full_url', $full_url, PDO::PARAM_STR);

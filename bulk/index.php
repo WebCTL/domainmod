@@ -51,6 +51,12 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
         header("Location: cf/step-one/");
         exit;
 
+    } elseif ($action == DomainMOD\SubdomainBulk::ACTION) {
+
+        // Add Subdomains has its own page
+        header("Location: subdomains/");
+        exit;
+
     } else {
 
         if ($action == '') {
@@ -88,6 +94,8 @@ if ($action == '') {
     echo $form->showDropdownTop('action', _('Choose Action'), '', '', '', false, true);
     echo $form->showDropdownOption('', _('Choose Action'), $action);
     echo $form->showDropdownOption('AD', _('Add Domains'), $action);
+    // Add Subdomains needs the subdomains table, so it's offered only after the database update
+    if (DomainMOD\Subdomains::isAvailable()) echo $form->showDropdownOption(DomainMOD\SubdomainBulk::ACTION, _('Add Subdomains'), $action);
     echo $form->showDropdownOption('AN', _('Add a Note'), $action);
     echo $form->showDropdownOption('FR', _('Renew Domains (Update Expiry Date, Mark as Active, Add Note)'), $action);
     echo $form->showDropdownOption('RENEW', _('Renew Domains (Update Expiry Date Only)'), $action);
@@ -98,6 +106,15 @@ if ($action == '') {
     echo $form->showDropdownOption('PO', _('Mark as Pending (Other)'), $action);
     echo $form->showDropdownOption('E', _('Mark as Expired'), $action);
     echo $form->showDropdownOption('S', _('Mark as Sold'), $action);
+    // The for-sale actions need the 5.01.0 database update's columns
+    if (DomainMOD\DomainInvesting::isAvailable()) {
+        echo $form->showDropdownOption('MFS', _('Mark as For Sale'), $action);
+        echo $form->showDropdownOption('RFS', _('Remove from Sale'), $action);
+    }
+    // Renew or Drop's action needs its database update's columns
+    if (DomainMOD\RenewalDecision::isAvailable()) {
+        echo $form->showDropdownOption('SRD', _('Set Renewal Decision'), $action);
+    }
     echo $form->showDropdownOption('AURNE', _('Mark as Auto-Renewal'), $action);
     echo $form->showDropdownOption('AURND', _('Mark as Manual Renewal'), $action);
     echo $form->showDropdownOption('PRVE', _('Mark as Private WHOIS'), $action);

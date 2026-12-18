@@ -93,8 +93,12 @@ class AuditTrailAdminTest extends TestCase
         $this->assertStringContainsString("array('use_watch_list'));", $settings);
         // (and from 5.0.0, Password Sign-In's own form, see SSO-PLAN.local.md)
         $this->assertStringContainsString("array('password_sign_in_admins_only'));", $settings);
-        $this->assertSame(4, substr_count($settings, "\$history_op->capture('setting', "));
-        $this->assertSame(4, substr_count($settings, '$history_op->finish();'));
+        // (and from 5.01.0, the Domain Health checks' own form, see DOMAIN-HEALTH-PLAN.local.md)
+        $this->assertStringContainsString("array('health_checks'));", $settings);
+        // (and from 5.01.0, the Calendar Feeds switch's own form, see ICAL-EXPIRY-FEED-PLAN.local.md)
+        $this->assertStringContainsString("array('allow_calendar_feeds'));", $settings);
+        $this->assertSame(6, substr_count($settings, "\$history_op->capture('setting', "));
+        $this->assertSame(6, substr_count($settings, '$history_op->finish();'));
         $this->assertContains('smtp_password', ChangeHistory::SECRET['setting']);
         $this->assertArrayNotHasKey('smtp_password', ChangeHistory::FIELDS['setting']);
 

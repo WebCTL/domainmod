@@ -24,9 +24,15 @@ namespace DomainMOD\Tests\Unit;
 
 use DomainMOD\CombinedCostReport;
 use DomainMOD\CostReport;
+use DomainMOD\Currency;
+use DomainMOD\DomainInvesting;
+use DomainMOD\DomainLedger;
 use DomainMOD\Layout;
 use DomainMOD\ReportFigures;
 use DomainMOD\Reporting;
+use DomainMOD\ReportTypes;
+use DomainMOD\Tests\Support\RecordingPdo;
+use DomainMOD\Tests\Support\UnconnectedDatabase;
 use DomainMOD\Time;
 use PHPUnit\Framework\TestCase;
 
@@ -48,6 +54,9 @@ class ReportFiguresTest extends TestCase
     protected function tearDown(): void
     {
         $_SESSION = $this->session ?? array();
+        DomainInvesting::resetAvailable();
+        DomainLedger::resetAvailable();
+        UnconnectedDatabase::remove();
     }
 
     private function pdo()
@@ -278,6 +287,60 @@ class ReportFiguresTest extends TestCase
             $upcoming['domains']);
     }
 
+    // The Reporting page's All line (Greg's choices, 2026-12-04) is every type's 30-day tile added together, with and
+    // without hosting, and it's the All Renewals report's own 30-day tile for the same dates and saved rates, a hosting
+    // renewal projected for exactly day 30 included
+    public function testTheUpcomingAllFigureIsTheAllRenewalsReportsThirtyDayTile()
+    {
+        $today = $this->day(0);
+        $cert = function ($days, $fee = true, $cost = 20.0) {
+            $row = $this->cert($days, $fee, $cost);
+            $row->order_expiry_date = '1970-01-01';
+            $row->renewal_date = $row->expiry_date;
+            $row->next_date = $row->expiry_date;
+            return $row;
+        };
+        $service = function ($days, $term, $cost, $fee = 1) {
+            $date = $this->day($days);
+            return (object) array('id' => $days, 'name' => 's' . $days, 'expiry_date' => $date, 'billing_term' => $term,
+                'renewal_day' => (int) substr($date, 8, 2), 'autorenew' => '1', 'active' => '1', 'has_fee' => $fee,
+                'has_rate' => 1, 'converted_cost' => $cost);
+        };
+        $domains = array($this->domain(-3), $this->domain(1), $this->domain(30, '1', false), $this->domain(12, '1', true, 2.5));
+        $certs = array($cert(-1), $cert(5, true, 7.25), $cert(31));
+        $services = array($service(30, 12, 40.0), $service(-2, 1, 3.0), $service(10, 1, 6.0, 0), $service(31, 12, 9.0));
+
+        foreach (array(false, true) as $hosting) {
+            $figures = new ReportFigures($this->pdo(), new Reporting(), new Time(), 1, $hosting);
+            $figures->useRows('domains', $domains, $today);
+            $figures->useRows('ssl', $certs, $today);
+            if ($hosting) $figures->useRows('hosting', $services, $today);
+            $upcoming = $figures->upcoming();
+
+            $types = $hosting ? array('domains', 'hosting', 'ssl') : array('domains', 'ssl');
+            $this->assertSame(array_merge(array('all'), $types), array_keys($upcoming), 'All first');
+            foreach (array('count', 'missing') as $key) {
+                $this->assertSame(array_sum(array_column(array_intersect_key($upcoming, array_flip($types)), $key)), $upcoming['all'][$key], $key);
+            }
+            $this->assertSame(array_sum(array_column(array_intersect_key($upcoming, array_flip($types)), 'cost')),
+                $upcoming['all']['cost']);
+
+            $report = new \DomainMOD\CombinedRenewalReport($this->pdo(), new Reporting(), new Time(), 1, $hosting);
+            $report->useRows('domains', $domains);
+            $report->useRows('ssl', $certs);
+            if ($hosting) $report->useRows('hosting', $services);
+            $tile = $report->read($today, $today)['tiles'][ReportFigures::UPCOMING_DAYS]['total'];
+            $this->assertSame($tile['count'], $upcoming['all']['count'], $hosting ? 'with hosting' : 'without hosting');
+            $this->assertSame($tile['missing'], $upcoming['all']['missing']);
+            $this->assertSame($tile['cost'], $upcoming['all']['cost']);
+        }
+        // With hosting: the domains due on days 1, 12, and 30, the certificate on day 5, and the yearly service on day 30,
+        // the monthly one's renewals on days 10 and 40 (one in the window, without a fee), and the overdue monthly one's
+        // next renewal
+        $this->assertSame(7, $upcoming['all']['count']);
+        $this->assertSame(2, $upcoming['all']['missing']);
+    }
+
     public function testTheWindowTotalsCountEachWindowFromToday()
     {
         $rows = array($this->domain(-1), $this->domain(0), $this->domain(30), $this->domain(60, '1', false),
@@ -377,10 +440,11 @@ class ReportFiguresTest extends TestCase
             $this->assertStringContainsString("\$missing_fees = DomainMOD\\ReportFigures::missingFeeRows(\$pdo, '" . $type . "');",
                 file_get_contents($root . '/' . $page), $page);
         }
-        foreach (array('reporting/domains/upcoming-renewals.php', 'reporting/ssl/upcoming-renewals.php') as $page) {
-            $this->assertStringContainsString('$windows = DomainMOD\\ReportFigures::windowTotals($rows, $today, $window_ends);',
-                file_get_contents($root . '/' . $page), $page);
-        }
+        $this->assertStringContainsString('$windows = DomainMOD\\ReportFigures::windowTotals($rows, $today, $window_ends);',
+            file_get_contents($root . '/reporting/domains/upcoming-renewals.php'));
+        // SSL certificates by their renewal date (see SslOrderDate)
+        $this->assertStringContainsString("\$windows = DomainMOD\\ReportFigures::windowTotals(\$rows, \$today, \$window_ends, 'renewal_date');",
+            file_get_contents($root . '/reporting/ssl/upcoming-renewals.php'));
         $this->assertStringContainsString('$total_saving = DomainMOD\\ReportFigures::totalSaving($savings);',
             file_get_contents($root . '/reporting/domains/tld-pricing.php'));
     }
@@ -505,6 +569,106 @@ class ReportFiguresTest extends TestCase
         $total_costs_figure = eval($match[0] . "\nreturn \$total_costs_figure;");
         $this->assertSame('None', $total_costs_figure('all')['text']);
         $this->assertSame('$0.00 a year', $total_costs_figure('domains')['text']);
+    }
+
+    // The Reporting page's Profit and Loss figure (Greg's choice, 2026-12-06): By Year's row for this year in the user's
+    // time zone, read with the user's currency and saved rates, and nothing before the ledger is there
+    public function testTheProfitAndLossFigureIsThisYearsRowInByYear()
+    {
+        $pdo = new RecordingPdo(array(
+            'FROM user_settings' => array(array(array('id' => '2', 'currency' => 'CAD', 'symbol' => '$', 'symbol_order' => '0',
+                'symbol_space' => '0'))),
+            'AS valued' => array(array(array('money_in' => '1500.00', 'money_out' => '260.00', 'entries' => '5', 'valued' => '5')))));
+        $figures = new ReportFigures($pdo, new Reporting(), new Time(), 3, false);
+        $this->assertNull($figures->profitLossThisYear());
+        $this->assertCount(0, $pdo->statementsWith('AS valued'));
+
+        $property = new \ReflectionProperty(DomainInvesting::class, 'available');
+        $available = $property->getValue();
+        foreach (array(DomainInvesting::FOR_SALE, DomainInvesting::LEDGER) as $part) $available[spl_object_id($pdo) . ':' . $part] = true;
+        $property->setValue(null, $available);
+        $figures->useToday('2026-12-06');
+        $year = $figures->profitLossThisYear();
+        $this->assertIsArray($year);
+        UnconnectedDatabase::install();
+        $this->assertSame(array('net' => '1240.00', 'entries' => 5, 'valued' => 5), array_diff_key($year, array('report' => 0)));
+        // with the report, to show the amount in the currency it was worked out in
+        $this->assertSame('$1,240.00', $year['report']->moneyText(new Currency(), $year['net']));
+        $read = $pdo->statementsWith('AS valued');
+        $this->assertCount(1, $read);
+        $this->assertSame(array('rate_user' => 3, 'entry_start' => '2026-01-01', 'entry_end' => '2026-12-31'), $read[0]['params']);
+        // in the user's currency (the CASE in DomainLedger::viewerSql() compares with its id), read with the entries in
+        // one read-only snapshot
+        $this->assertStringContainsString("t.currency_id = '2'", $read[0]['sql']);
+        $sql = array_column($pdo->log, 'sql');
+        $this->assertSame(array('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',
+            'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY', 'user_settings', 'AS valued', 'COMMIT'),
+            array_map(function ($statement) {
+                foreach (array('user_settings', 'AS valued') as $part) if (strpos($statement, $part) !== false) return $part;
+                return $statement;
+            }, array_slice($sql, array_search('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', $sql, true))));
+
+        // and this year is the user's, in their time zone: at 10:30 on 31 December in UTC, it's already 2027 in Kiritimati
+        $_SESSION['s_default_timezone'] = 'Pacific/Kiritimati';
+        $time = new class extends Time {
+            public function userToday($now = 'now')
+            {
+                return parent::userToday('@1798713000');
+            }
+        };
+        (new ReportFigures($pdo, new Reporting(), $time, 3, false))->profitLossThisYear();
+        $read = $pdo->statementsWith('AS valued');
+        $this->assertSame('2027-01-01', end($read)['params']['entry_start']);
+    }
+
+    // The Profit and Loss tile's figure, run from the page's own code: a profit or a loss in the user's currency,
+    // breaking even, nothing recorded this year, and no figure when every entry this year has no rate
+    public function testTheProfitAndLossFigureSaysProfitOrLossThisYear()
+    {
+        $source = file_get_contents(dirname(__DIR__, 2) . '/reporting/index.php');
+        $this->assertSame(1, preg_match('~\$profit_loss_figure = function .*?\n\};~s', $source, $match));
+        UnconnectedDatabase::install();
+        $currency = new Currency();
+        $profit_loss_figure = eval($match[0] . "\nreturn \$profit_loss_figure;");
+        $report = new \DomainMOD\ProfitLossReport(new RecordingPdo(), 1, array('id' => 1, 'code' => 'EUR', 'symbol' => '&euro;',
+            'order' => '1', 'space' => '1'), '2026-12-06', false);
+        $year = function ($net, $entries, $valued) use ($report) {
+            return array('net' => $net, 'entries' => $entries, 'valued' => $valued, 'report' => $report);
+        };
+
+        $this->assertSame('1,240.00 € profit this year', $profit_loss_figure($year('1240.00', 4, 4)));
+        $this->assertSame('310.50 € loss this year', $profit_loss_figure($year('-310.50', 2, 1)));
+        // exact, as the report shows it, where a float would change the last cent
+        $this->assertSame('100,000,000,000,000.01 € profit this year', $profit_loss_figure($year('100000000000000.01', 1, 1)));
+        $this->assertSame('Broke even this year', $profit_loss_figure($year('0.00', 2, 2)));
+        $this->assertSame('Nothing recorded this year', $profit_loss_figure($year('0.00', 0, 0)));
+        $this->assertSame('', $profit_loss_figure($year('0.00', 3, 0)),
+            'every entry is left out for having no rate, so its Net would leave out everything recorded');
+        $this->assertSame('', $profit_loss_figure(null));
+        $this->assertStringContainsString("\$profit_loss = \$figures->profitLossThisYear();", $source);
+        $this->assertStringContainsString("'bi-graph-up-arrow', 'secondary',\n            \$profit_loss_figure(\$profit_loss));", $source);
+    }
+
+    // The Reporting page's Upcoming Renewals figures, run from the page's own code: All's line shows the types' figures
+    // added together (see ReportFigures::upcoming()), as each type's line shows its own
+    public function testTheUpcomingRenewalsFigureShowsAllsTotal()
+    {
+        $source = file_get_contents(dirname(__DIR__, 2) . '/reporting/index.php');
+        $this->assertSame(1, preg_match('~\$upcoming_figure = function .*?\n\};~s', $source, $match));
+        $money = function ($amount) {
+            return '$' . number_format((float) $amount, 2);
+        };
+        $upcoming = array('all' => array('count' => 3, 'cost' => 62.1, 'missing' => 0),
+            'domains' => array('count' => 2, 'cost' => 50.0, 'missing' => 0),
+            'ssl' => array('count' => 1, 'cost' => 12.1, 'missing' => 0));
+        $upcoming_figure = eval($match[0] . "\nreturn \$upcoming_figure;");
+        $this->assertSame('3 · $62.10', $upcoming_figure('all')['text']);
+        $this->assertSame('2 · $50.00', $upcoming_figure('domains')['text']);
+        $upcoming['all'] = array('count' => 0, 'cost' => 0.0, 'missing' => 0);
+        $upcoming_figure = eval($match[0] . "\nreturn \$upcoming_figure;");
+        $this->assertSame('None', $upcoming_figure('all')['text']);
+        // And the Upcoming Renewals card's lines start with All, so All's line gets that figure
+        $this->assertSame('all', ReportTypes::types('renewals', false)[0]);
     }
 
     public function testAMenuLinkShowsItsFigureBeforeTheArrowAndSaysItToScreenReaders()

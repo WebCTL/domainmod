@@ -150,6 +150,13 @@ class DomainRefresh
      */
     public function refresh($domain_id, $user_id, ?callable $before_lookup = null)
     {
+        // The demo makes no outside lookups (RDAP, WHOIS, or a registrar's API), as cron.php and the Task Scheduler's
+        // Run Now make none there either
+        if (defined('DEMO_INSTALLATION') && DEMO_INSTALLATION == true) {
+            $demo = _("Domains can't be refreshed on the demo.");
+            return array(false, array($demo), array('summary' => $demo, 'reasons' => array(), 'changes' => array(), 'notes' => array()));
+        }
+
         $row = $this->getDomainRow($domain_id, false);
         // Each return also gives the result in parts (a summary, reasons, changes, and notes), all translated and
         // escaped, for the edit page's compact result (System::showMessageResult())
@@ -222,6 +229,11 @@ class DomainRefresh
             if (in_array($api_name, self::$unsupported_apis, true)) {
 
                 $fallback_lines[] = sprintf(_("Refreshing through the %s API isn't supported yet, so public RDAP and WHOIS data was used instead."), $this->html($api_name));
+
+            } elseif (Freenom::isShutDown($api_name)) {
+
+                // Freenom's API has shut down, so it isn't asked (see Freenom::isShutDown())
+                $fallback_lines[] = Freenom::refreshLine();
 
             } elseif ($this->hasUnreadableCredentials($row, $api_name)) {
 
@@ -370,7 +382,8 @@ class DomainRefresh
             'expiry_date' => $details['expiry_date'] !== '' ? $details['expiry_date'] : (string) $row->expiry_date,
             'lines' => array_merge(array($first_line), $fallback_lines, $lines),
             'parts' => array('summary' => $first_line, 'reasons' => $parts['reasons'], 'changes' => $parts['changes'],
-                'notes' => array_merge($fallback_lines, $parts['notes']))) + $outcome;
+                'notes' => array_merge($fallback_lines, $parts['notes'])) + array_intersect_key($parts,
+                array('expiry' => true, 'renewal_offer' => true, 'renewal_note' => true))) + $outcome;
 
         $success_outcome = $this->withLiveDns($success_outcome, $row, $user_id, $deadline, $scheduled,
             $this->startedUs($started, $started_us, $entry_us), false);
@@ -631,6 +644,7 @@ class DomainRefresh
 
         $api_name = (string) $row->api_registrar_name;
         if ($api_name === '' || $api_name === 'RDAP' || in_array($api_name, self::$unsupported_apis, true)
+            || Freenom::isShutDown($api_name)
             || $this->hasUnreadableCredentials($row, $api_name) || !$this->hasCredentials($row, $api_name)) return '';
 
         return $api_name;
@@ -823,8 +837,8 @@ class DomainRefresh
      * DomainRefreshSchedule kind), result (the code for last_result), source, started (when the lookup started, a
      * timestamp, or 0), busy (whether its server should be skipped for the rest of the run), whois_server (the WHOIS
      * server a query was made to, or ''), and public_done (whether the public attempt ended: its request for the domain
-     * was sent, or the answer was definite without one). A lookup the deadline stopped before it asked anyone is put off
-     * (deferred), and never counts as a failed status check.
+     * was sent, or the answer was definite without one). A lookup the deadline stopped before it asked anyone, or one
+     * this server refused (see Rdap::$local_refusal), is put off (deferred), and never counts as a failed status check.
      */
     protected function fetchPublicData($row, $deadline)
     {
@@ -840,7 +854,11 @@ class DomainRefresh
         $rdap = $this->rdap();
         $lookup = $rdap->lookup($row->domain, $deadline);
 
-        if ($rdap->deadline_stopped) return array('', null, _('The RDAP lookup failed. Please try again later.'), '', array('started' => 0) + $result);
+        // A local refusal after the registry was asked (such as on a redirect it gave) still counts the request as sent
+        if ($rdap->deadline_stopped || $rdap->local_refusal !== '') {
+            return array('', null, _('The RDAP lookup failed. Please try again later.'), '',
+                array('started' => 0, 'sent' => $rdap->domain_request_delivered) + $result);
+        }
 
         if (!in_array($lookup['status'], array('ok', 'no_server'), true)) $this->failed_started = $started;
         $result['source'] = 'rdap';
@@ -875,8 +893,8 @@ class DomainRefresh
         $failure = array('kind' => DomainRefreshSchedule::FAILURE) + $result;
         list($found, $server) = $whois->serverFor(Domain::forApi($row->domain), $deadline);
 
-        // The deadline cut off the question to IANA, so nothing failed
-        if (!$found && $whois->discovery_cut_off) {
+        // The deadline cut off the question to IANA, or this server refused it, so nothing failed
+        if (!$found && ($whois->discovery_cut_off || $whois->local_refusal !== '')) {
             return array('', null, $this->tldMessage(_("The WHOIS server for .%s domains couldn't be found. Please try again later."), $row->tld), '',
                 array('kind' => DomainRefreshSchedule::DEFERRED, 'result' => DomainRefreshSchedule::DEFERRED, 'started' => 0) + $result);
         }
@@ -898,8 +916,9 @@ class DomainRefresh
         $failure = array('kind' => DomainRefreshSchedule::FAILURE) + $result;
         $lookup = $whois->lookup($row->domain, $deadline);
 
-        // A query the deadline stopped wasn't sent, so it doesn't count toward the server's share either
-        if ($whois->deadline_stopped) {
+        // A query the deadline stopped, or this server refused, wasn't sent, so it doesn't count toward the server's
+        // share either
+        if ($whois->deadline_stopped || $whois->local_refusal !== '') {
             return array('', null, _('The WHOIS lookup failed. Please try again later.'), $whois_line,
                 array('kind' => DomainRefreshSchedule::DEFERRED, 'result' => DomainRefreshSchedule::DEFERRED, 'started' => 0,
                     'whois_server' => '') + $result);
@@ -955,13 +974,17 @@ class DomainRefresh
 
         } else {
 
-            // Without IANA's bootstrap (it can't be had, or the deadline cut its download off, even with an expired
-            // copy that doesn't name the TLD), nothing was asked of any registry, so the domain waits for a later run
-            if (!$rdap->hasBootstrap($deadline) || Rdap::downloadCutOff()) return $result;
+            // Without IANA's bootstrap (it can't be had, or the deadline cut its download off, or this server refused it,
+            // even with an expired copy that doesn't name the TLD), nothing was asked of any registry, so the domain
+            // waits for a later run
+            if (!$rdap->hasBootstrap($deadline) || Rdap::downloadCutOff() || Rdap::downloadLocalRefusal()) return $result;
 
             $whois = $this->whois();
             list($found, $whois_server) = $whois->serverFor($ascii_domain, $deadline);
-            if (!$found) return $whois->discovery_cut_off ? $result : array('source' => 'whois', 'result' => 'whois_server_unknown') + $failure;
+            if (!$found) {
+                return ($whois->discovery_cut_off || $whois->local_refusal !== '') ? $result
+                    : array('source' => 'whois', 'result' => 'whois_server_unknown') + $failure;
+            }
             if ($whois_server === '') return array('source' => 'whois', 'result' => 'no_source', 'public_done' => !Rdap::$bootstrap_stale) + $failure;
             if (($run->whois_counts[$whois_server] ?? 0) >= DomainQueue::WHOIS_PER_SERVER) {
                 return array('kind' => DomainRefreshSchedule::BUSY, 'result' => DomainRefreshSchedule::BUSY) + $result;
@@ -1067,7 +1090,7 @@ class DomainRefresh
             $started = gmdate('Y-m-d H:i:s');
             $lookup = $rdap->lookup($row->domain, $deadline, true);
 
-            if ($rdap->deadline_stopped) return null;
+            if ($rdap->deadline_stopped || $rdap->local_refusal !== '') return null;
             if ($run !== null && $key !== '' && ($lookup['status'] ?? '') === 'rate_limited') $run->busy[$key] = true;
 
             if (($lookup['status'] ?? '') === 'no_server') return array('read' => 'whois', 'codes' => array(), 'started' => $started);
@@ -1395,6 +1418,26 @@ class DomainRefresh
                 $history_op->record('domain', (int) $row->id, 'dns_servers', $history_dns[0], $history_dns[1], $source);
             }
             $this->recordStatus($history_op, (int) $row->id, $status, $status_history);
+
+            /*
+             * Profit and Loss (see DomainLedger::makeRenewalOffer()): a Refresh run by a user that moved the expiry date
+             * offers to record the renewal, worked out from this write (the expiry date read under the lock above and
+             * the one just written), with the fee, status revision, and restore generation read in this transaction.
+             * The scheduled task makes no offer.
+             */
+            $expiry_part = array();
+            if ($history_source === ChangeHistory::SOURCE_REFRESH && (string) $new['expiry_date'] !== (string) $row->expiry_date
+                && DomainLedger::isAvailable($pdo)) {
+                list($renewal_offer, $renewal_note) = DomainLedger::makeRenewalOffer($pdo,
+                    array('expiry_date' => (string) $row->expiry_date, 'registrar_id' => (int) $row->registrar_id),
+                    array('id' => (int) $row->id, 'expiry_date' => (string) $new['expiry_date'], 'registrar_id' => (int) $row->registrar_id,
+                        'account_id' => (int) $row->account_id, 'fee_id' => $sql_fees !== '' ? (int) $fee_id : (int) $row->fee_id,
+                        'privacy' => (int) $new['privacy'], 'active' => (int) $row->active), $user_id, $this->time->userToday(),
+                    $sql_fees !== '');
+                $expiry_part = array('expiry' => array((string) $row->expiry_date, (string) $new['expiry_date']),
+                    'renewal_offer' => $renewal_offer, 'renewal_note' => $renewal_note);
+            }
+
             $history_op->compare($history_before, '', $source);
             $history_op->finish();
 
@@ -1402,7 +1445,7 @@ class DomainRefresh
 
             return array(true, array_merge($changes, $cost_lines, $notes_lines),
                 array('reasons' => array(), 'changes' => $changes, 'notes' => array_merge($notes_lines, $cost_lines),
-                    'changed' => true, 'dns_changed' => $new['dns_id'] !== (int) $row->dns_id));
+                    'changed' => true, 'dns_changed' => $new['dns_id'] !== (int) $row->dns_id) + $expiry_part);
 
         } catch (\Throwable $e) {
 
@@ -1950,11 +1993,12 @@ class DomainRefresh
      * Whether the database has the task's table (version AVAILABLE_FROM or later, and domain_refresh_status with every
      * column this version creates), worked out once per request and connection, as DomainStatus::isAvailable() is
      */
-    public static function scheduleAvailable($pdo = null)
+    public static function scheduleAvailable($pdo = null, $strict = false)
     {
         try {
             $pdo = $pdo ?? Database::getInstance()->cnxx;
         } catch (\Throwable $e) {
+            if ($strict) throw $e;
             return false;
         }
         if (!is_object($pdo)) return false;
@@ -1981,7 +2025,9 @@ class DomainRefresh
 
         } catch (\Throwable $e) {
 
-            $available = false;
+            // Only an answer the queries gave is kept (with $strict, for the Task Scheduler's turns, the error is thrown)
+            if ($strict) throw $e;
+            return false;
 
         }
 
@@ -2019,9 +2065,9 @@ class DomainRefresh
      * Whether a scheduled run would have work: a due domain (the candidate query, with LIMIT 1), for the turns the tasks
      * take in a cron run with a time limit (see Scheduler::turn()). False, without a query, before the database update.
      */
-    public static function reserveNeeded(\PDO $pdo)
+    public static function reserveNeeded(\PDO $pdo, $strict = false)
     {
-        if (!self::scheduleAvailable($pdo)) return false;
+        if (!self::scheduleAvailable($pdo, $strict)) return false;
         return (bool) self::candidates($pdo, 1);
     }
 
@@ -2055,7 +2101,7 @@ class DomainRefresh
     /*
      * The status line at the top of the domain edit page's Change History section: when the task last checked the
      * domain and when it checks it next, why the last check failed or was put off, or that automatic checks are off
-     * (with a link to the Task Scheduler for administrators). '' before the database update, and for a domain that
+     * (after why the last check failed, when it did, with a link to the Task Scheduler for administrators). '' before the database update, and for a domain that
      * isn't live (Expired or Sold) or doesn't exist. Every value is escaped, and the dates are in the viewer's time zone.
      */
     public static function statusLine(\PDO $pdo, $domain_id)
@@ -2097,8 +2143,16 @@ class DomainRefresh
             WHERE slug = 'domain-refresh'
             LIMIT 1")->fetchColumn();
 
+        $result = (string) $row['last_result'];
+
         if ((string) $active !== '1') {
-            $line = $esc(_('Automatic checks are off.'));
+            // A last check that failed still says why while the task is off, since the domain health card's Refresh link
+            // points here (a check that was put off isn't a failure)
+            $line = '';
+            if ($row['has_status'] !== null && self::isFailedResult($result)) {
+                $line = $esc(_('The last check failed.') . ' ' . self::resultText($result)) . ' ';
+            }
+            $line .= $esc(_('Automatic checks are off.'));
             if ((int) ($_SESSION['s_is_admin'] ?? 0) === 1) {
                 // TRANSLATORS: %1$s and %2$s are the start and end of the link to the Task Scheduler page.
                 $line .= ' ' . sprintf($esc(_('An administrator can turn them on in the %1$sTask Scheduler%2$s.')),
@@ -2116,7 +2170,6 @@ class DomainRefresh
         };
         // A domain that's due already is checked by the next run
         $next = max(time(), (int) DomainRefreshSchedule::nextCheck($row, $row['expiry_date']));
-        $result = (string) $row['last_result'];
 
         if ($result === 'ok' || $result === 'changed') {
             $sources = array('registrar' => _("Last checked %s using your registrar's API."),
@@ -2126,7 +2179,7 @@ class DomainRefresh
                 . sprintf($esc(_('Next check around %s.')), $date($next));
         }
 
-        if ($result === DomainRefreshSchedule::BUSY || $result === 'rate_limited') {
+        if ($result === DomainRefreshSchedule::BUSY || $result === DomainRefreshSchedule::RATE_LIMITED) {
             $first = _('The last check was put off, because the RDAP or WHOIS server was busy.');
         } elseif ($result === DomainRefreshSchedule::DEFERRED || $result === DomainRefreshSchedule::DEFERRED_AFTER_API) {
             $first = _('The last check was put off, because the run ran out of time.');
@@ -2135,6 +2188,16 @@ class DomainRefresh
         }
 
         return $esc($first) . ' ' . sprintf($esc(_('Next try around %s.')), $date($next));
+    }
+
+    /*
+     * Whether a stored last_result is a failed check, as the status line reads it: anything but a success ('ok' or
+     * 'changed'), a check that was put off (busy, rate limited, or out of time), or no result yet
+     */
+    protected static function isFailedResult($result)
+    {
+        return !in_array((string) $result, array('', 'ok', 'changed', DomainRefreshSchedule::BUSY,
+            DomainRefreshSchedule::RATE_LIMITED, DomainRefreshSchedule::DEFERRED, DomainRefreshSchedule::DEFERRED_AFTER_API), true);
     }
 
     // A failed check's reason for the status line, from its stored last_result code (never text from a response)

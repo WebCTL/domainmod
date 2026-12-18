@@ -78,10 +78,13 @@ class NoticeTest extends TestCase
         $body = (new Notice())->upgradeWaitingBody();
 
         $this->assertStringContainsString('An administrator needs to sign in and run the upgrade', $body);
-        $this->assertStringContainsString('href="logout.php"', $body);
+        // Logout is a POST with the token, as every sign-out is (small fixes batch 4), and nothing else is posted
+        $this->assertStringContainsString('<form method="post" action="logout.php" class="d-inline"><input type="hidden" name="csrf_token"', $body);
+        $this->assertStringNotContainsString('href="logout.php"', $body);
+        $this->assertSame(1, substr_count($body, '<form'));
+        $this->assertSame(1, substr_count($body, 'csrf_token'));
         $this->assertStringNotContainsString('checks.php', $body);
         $this->assertStringNotContainsString('Upgrade Database', $body);
-        $this->assertStringNotContainsString('csrf_token', $body);
     }
 
     #[RunInSeparateProcess]
@@ -98,7 +101,7 @@ class NoticeTest extends TestCase
     public function testTheBodyHasOneWarningInNormalCase()
     {
         $this->defineSoftware();
-        $body = (new Notice())->upgradeBody('4.25.0', '<div class="requirements-here"></div>', 'csrf_token=abc%2B1');
+        $body = (new Notice())->upgradeBody('4.25.0', '<div class="requirements-here"></div>');
 
         $this->assertSame(1, substr_count($body, 'alert alert-danger'));
         $this->assertSame(1, substr_count($body, '>Critical Warning</h3>'));
@@ -109,22 +112,26 @@ class NoticeTest extends TestCase
     }
 
     #[RunInSeparateProcess]
-    public function testTheBodyShowsTheChecklistAndTheUpgradeLink()
+    public function testTheBodyShowsTheChecklistAndTheUpgradeButton()
     {
         $this->defineSoftware();
-        $body = (new Notice())->upgradeBody('4.25.0', '<div class="requirements-here"></div>', 'csrf_token=abc%2B1');
+        $_SESSION['s_csrf_token'] = 'abc+1';
+        $body = (new Notice())->upgradeBody('4.25.0', '<div class="requirements-here"></div>');
 
         $this->assertStringContainsString('<h3 class="h5 mt-4 mb-3">v4.26.0 Software Requirements</h3>', $body);
         $this->assertStringContainsString('<div class="requirements-here"></div>', $body);
-        $this->assertStringContainsString('href="checks.php?u=1&amp;csrf_token=abc%2B1"', $body);
-        $this->assertStringContainsString('Upgrade Database', $body);
+        // Upgrade Database posts u=1 with the session's token, since following a link never runs an action
+        $this->assertStringContainsString('<form method="post" action="checks.php" class="d-inline"><input type="hidden" name="csrf_token" value="abc+1">', $body);
+        $this->assertMatchesRegularExpression('/<input type="hidden" class="form-control" name="u" value="1"><button type="submit" class="btn btn-danger domainmod-css-button">Upgrade Database<\/button><\/form>/', $body);
+        $this->assertStringNotContainsString('checks.php?', $body);
+        $this->assertStringNotContainsString('csrf_token=', $body);
     }
 
     #[RunInSeparateProcess]
     public function testTheBodyEscapesTheDatabaseVersion()
     {
         $this->defineSoftware();
-        $body = (new Notice())->upgradeBody('4.25.0<script>', '', 'csrf_token=abc');
+        $body = (new Notice())->upgradeBody('4.25.0<script>', '');
 
         $this->assertStringContainsString('(4.25.0&lt;script&gt;)', $body);
         $this->assertStringNotContainsString('<script>', $body);

@@ -99,8 +99,14 @@ try {
         }
         $keys_state = DomainMOD\KeyState::peek($pdo);
         foreach ($keys_state['history']['keys'] as $keys_entry) {
+            // TRANSLATORS: A key's role in the MFA Key page's key history table, on its own in a table cell.
             $keys_role = hash_equals($keys_state['current'], $keys_entry['fp']) ? _('in use')
-                : ($keys_entry['stopped'] ? _('encryption stopped with it') : ($keys_entry['imported'] ? _('from a restored backup') : _('used before')));
+                // TRANSLATORS: A key's role in the MFA Key page's key history table, on its own in a table cell.
+                : ($keys_entry['stopped'] ? _('encryption stopped with it')
+                    // TRANSLATORS: A key's role in the MFA Key page's key history table, on its own in a table cell.
+                    : ($keys_entry['imported'] ? _('from a restored backup')
+                        // TRANSLATORS: A key's role in the MFA Key page's key history table, on its own in a table cell.
+                        : _('used before')));
             // Stored in UTC, and shown in the user's time zone (a time that can't be read is shown as stored)
             $keys_history[] = array($keys_entry['id'], $keys_role, $keys_time($keys_entry['from']), $keys_time($keys_entry['to']));
         }
@@ -214,6 +220,9 @@ if ($mfa_key_failed) {
     </tbody></table></div><?php
     } ?>
 </div>
+<p class="text-body-secondary small mt-3 mb-0"><?php
+// TRANSLATORS: The two %s wrap the link to the Encrypting Saved Credentials section of the User Guide and must stay.
+echo sprintf(htmlspecialchars(_('See %sEncrypting Saved Credentials%s in the User Guide for how the MFA key is used.'), ENT_QUOTES, 'UTF-8'), '<a target="_blank" href="https://domainmod.org/docs/userguide/security/#encrypting-saved-credentials">', '</a>'); ?></p>
 
 <?php require_once DIR_INC . '/layout/footer.inc.php'; ?>
 <script src="<?php echo $layout->assetUrl('js/copy-command.js'); ?>"></script>

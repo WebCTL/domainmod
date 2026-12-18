@@ -537,11 +537,11 @@ class LiveDns
         return inet_ntop(inet_pton($address));
     }
 
-    // Whether an address is outside every special-use range Rdap knows (an IPv4-mapped IPv6 address is judged by the
-    // IPv4 address it carries), for the edit page's "(not a public address)" mark
+    // Whether an address is public by OutboundGuard's list, the one every outbound request uses (an IPv4-mapped IPv6
+    // address is judged by the IPv4 address it carries), for the edit page's "(not a public address)" mark
     public static function isPublicAddress($address)
     {
-        return self::rdap()->isPublicAddress($address);
+        return OutboundGuard::isPublicAddress((string) $address);
     }
 
     protected static function rdap()
@@ -1464,7 +1464,9 @@ class LiveDns
         }
 
         if (in_array($set, self::setList($row['truncated_sets']), true)) {
-            $html .= '<p class="mb-2 small text-body-secondary">' . $esc(_('The answer had more than 100 entries, so only the first 100 were kept.')) . '</p>';
+            // TRANSLATORS: %s is a number of entries, used twice
+            $html .= '<p class="mb-2 small text-body-secondary">' . $esc(sprintf(ngettext('The answer had more than %1$s entry, so only the first %1$s was kept.',
+                'The answer had more than %1$s entries, so only the first %1$s were kept.', self::SET_CAP), number_format(self::SET_CAP))) . '</p>';
         }
         if (in_array($set, $stale, true)) {
             $html .= '<p class="mb-2 small text-body-secondary">' . $esc(_("This record set couldn't be checked this time, so this is the answer from an earlier check.")) . '</p>';

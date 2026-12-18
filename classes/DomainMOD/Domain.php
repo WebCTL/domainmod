@@ -295,6 +295,36 @@ class Domain
         $stmt->execute();
     }
 
+    /*
+     * Marks domains Expired, by id (never by name, since two records can share a name), inside the caller's transaction,
+     * after it has locked them: the one status write the Bulk Updater's Mark as Expired and Renew or Drop's Mark as
+     * Expired share, so the two can't drift. The redirect checks of a domain moving out of a live status are dropped
+     * first (RedirectCheck::bumpForStatus()), then Profit and Loss's status_date (the user's $today) and status_revision
+     * change only on a domain whose status really changes (DomainLedger::statusSql(), while the two status columns are
+     * there), the domain comes off sale (while the for-sale columns are there), and $notes, when given, goes before the
+     * domain's notes. The caller records the Change History and updates the segments.
+     */
+    public static function writeExpired(\PDO $pdo, array $domain_ids, $timestamp, $today, $notes = '')
+    {
+        $domain_ids = array_values(array_unique(array_map('intval', $domain_ids)));
+        if (!$domain_ids) return;
+
+        RedirectCheck::bumpForStatus($pdo, $domain_ids, '0', 'id');
+
+        $stmt = $pdo->prepare("
+            UPDATE domains
+            SET " . DomainLedger::statusSql($pdo) . "active = '0',
+                " . (DomainInvesting::isAvailable($pdo) ? "for_sale = '0',
+                " : "") . ($notes != '' ? "notes = CONCAT(:new_notes, '\r\n\r\n', notes),
+                " : "") . "update_time = :timestamp
+            WHERE id = :domain_id");
+        if ($notes != '') $stmt->bindValue('new_notes', (string) $notes, \PDO::PARAM_LOB);
+        $stmt->bindValue('timestamp', (string) $timestamp, \PDO::PARAM_STR);
+        DomainLedger::bindStatus($stmt, 0, (string) $today, $pdo);
+        $stmt->bindParam('domain_id', $bind_domain_id, \PDO::PARAM_INT);
+        foreach ($domain_ids as $bind_domain_id) $stmt->execute();
+    }
+
     public function getDomain($domain_id)
     {
         $pdo = $this->deeb->cnxx;
@@ -321,8 +351,11 @@ class Domain
         }
     }
 
+    // A renewal's new expiry date: $renewal_years added to the year, with February 29 renewed into a year that isn't a
+    // leap year becoming February 28 (DomainLedger::addYears()), so the date is always a real one
     public function getNewExpiry($expiry_date, $renewal_years)
     {
+        if (DomainLedger::isRealDate((string) $expiry_date)) return DomainLedger::addYears((string) $expiry_date, (int) $renewal_years);
         $expiry_pieces = explode("-", $expiry_date);
         return $expiry_pieces[0] + $renewal_years . "-" . $expiry_pieces[1] . "-" . $expiry_pieces[2];
     }
@@ -379,6 +412,11 @@ class Domain
     {
         $pdo = $this->deeb->cnxx;
 
+        // The status date (Profit and Loss, see DomainLedger::bindInsert()): today for a domain that's still held, and not
+        // set (Unknown) for one imported as Sold or Expired, which a Sale in the same row can set (Csv::importInvesting())
+        $ledger_status_date = in_array((int) $status, array(DomainLedger::STATUS_SOLD, DomainLedger::STATUS_EXPIRED), true)
+            ? DomainLedger::NOT_SET : $this->time->userToday();
+
         // Before the update, the old hosting_id column is written as 0 so it doesn't take its old default of 1 (a real
         // provider on some installs). A stopped upgrade that has dropped it writes the domain as the update does.
         if (!Hosting::legacyDomainColumn($pdo)) {
@@ -386,22 +424,22 @@ class Domain
                     INSERT INTO domains
                     (owner_id, registrar_id, account_id, domain, tld, expiry_date, cat_id, dns_id, ip_id,
                      fee_id, total_cost, `function`, notes, autorenew, privacy, creation_type_id,
-                     created_by, `active`, insert_time, update_time)
+                     created_by, `active`, " . DomainLedger::insertColumns($pdo) . "insert_time, update_time)
                     VALUES
                     (:oid, :rid, :raid, :domain, :tld, :expiry_date, :cat_id,
                      :dns_id, :ip_id, :fee_id, :total_cost, :function, :notes,
-                     :autorenew, :privacy, :creation_type_id, :user_id, :status, :insert_time, :update_time)");
+                     :autorenew, :privacy, :creation_type_id, :user_id, :status, " . DomainLedger::insertValues($pdo) . ":insert_time, :update_time)");
         } else {
             // Legacy: domains.hosting_id before 4.27.0
             $stmt = $pdo->prepare("
                     INSERT INTO domains
                     (owner_id, registrar_id, account_id, domain, tld, expiry_date, cat_id, dns_id, ip_id,
                      hosting_id, fee_id, total_cost, `function`, notes, autorenew, privacy, creation_type_id,
-                     created_by, `active`, insert_time, update_time)
+                     created_by, `active`, " . DomainLedger::insertColumns($pdo) . "insert_time, update_time)
                     VALUES
                     (:oid, :rid, :raid, :domain, :tld, :expiry_date, :cat_id,
                      :dns_id, :ip_id, 0, :fee_id, :total_cost, :function, :notes,
-                     :autorenew, :privacy, :creation_type_id, :user_id, :status, :insert_time, :update_time)");
+                     :autorenew, :privacy, :creation_type_id, :user_id, :status, " . DomainLedger::insertValues($pdo) . ":insert_time, :update_time)");
         }
         $stmt->bindValue('oid', $oid, \PDO::PARAM_INT);
         $stmt->bindValue('rid', $rid, \PDO::PARAM_INT);
@@ -424,6 +462,7 @@ class Domain
         $timestamp = $this->time->stamp();
         $stmt->bindValue('insert_time', $timestamp, \PDO::PARAM_STR);
         $stmt->bindValue('update_time', $timestamp, \PDO::PARAM_STR);
+        DomainLedger::bindInsert($stmt, $ledger_status_date, $pdo);
         $stmt->execute();
 
         $temp_domain_id = $pdo->lastInsertId('id');

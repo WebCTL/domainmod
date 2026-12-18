@@ -723,24 +723,37 @@ class RestoreRecovery
 
     /*
      * The restore's cleanup: the Change History's check, the Watch List's, the Refresh Domains task's, the Refresh SSL
-     * Certificates task's, Find Missing SSL Certificates', Live DNS's, the hosting links', the subdomains', the fees' (see feeCleanup()), then
-     * every user's new two-factor stamp (so sessions opened before the restore end), each safe to
-     * run twice. Returns what administrators should be told.
+     * Certificates task's, Find Missing SSL Certificates', Live DNS's, domain health's, SSL order dates', the hosting
+     * links', the subdomains', domain investing's, single sign-on's, the fees' (see feeCleanup()), the Sign-in Log's, the
+     * sign-in limits', the calendar feeds', the notification tables', For Sale publishing's settings, the Task Scheduler's
+     * result columns, the key state's write-back, then every user's new two-factor stamp (so sessions opened before the
+     * restore end), each safe to run twice. Returns what administrators should be told.
      */
     public static function cleanup($restore_id)
     {
         $pdo = Database::getInstance()->cnxx;
         self::historyCleanup($pdo, $restore_id);
         ChangeHistory::forgetAvailability();
+        // Every notification channel goes with a restore (see Notify::restoreCleanup())
+        Notify::restoreCleanup($pdo, self::restoredVersion($pdo));
+        // So do For Sale publishing's settings (see ForSalePublish::restoreCleanup())
+        ForSalePublish::restoreCleanup($pdo, self::restoredVersion($pdo));
         self::watchCleanup($pdo, $restore_id);
         self::refreshCleanup($pdo, $restore_id);
         self::sslRefreshCleanup($pdo, $restore_id);
         self::sslFindCleanup($pdo, $restore_id);
         self::liveDnsCleanup($pdo, $restore_id);
+        self::healthCleanup($pdo);
+        self::sslOrderDateCleanup($pdo);
         $notices = self::hostingLinksCleanup($pdo, $restore_id);
         $notices = array_merge($notices, self::subdomainsCleanup($pdo, $restore_id));
+        $notices = array_merge($notices, self::investingCleanup($pdo, $restore_id));
         $notices = array_merge($notices, self::ssoCleanup($pdo, $restore_id));
         $notices = array_merge($notices, self::feeCleanup($pdo));
+        self::signInLogCleanup($pdo, $restore_id);
+        self::signInLimitsCleanup($pdo);
+        self::calendarFeedsCleanup($pdo);
+        self::schedulerResultsCleanup($pdo);
         // The installation's own key state, saved before the import, put back (see KeyState::restoreWriteBack()). It
         // never fails the restore: a state that can't be written yet is kept, and the notices say so.
         $notices = array_merge($notices, KeyState::restoreWriteBack($pdo));
@@ -977,6 +990,557 @@ class RestoreRecovery
 
         DomainHostingLinks::forgetAvailability();
         return $notices;
+    }
+
+    /*
+     * Each domain investing table's columns, and the unique key its writes rely on (see investingCleanup()). The offers
+     * (domain_offers) have no unique key but their primary key, and must have no other: one a dump added (such as on
+     * domain_id and marketplace_id) could make clearing their marketplaces to Direct collide and fail every retry.
+     */
+    const INVESTING_TABLE_SHAPES = array(
+        'marketplaces' => array(array('id', 'name', 'url', 'notes', 'creation_type_id', 'created_by', 'insert_time', 'update_time'), 'name'),
+        'domain_listings' => array(array('id', 'domain_id', 'marketplace_id', 'listing_url', 'insert_time', 'update_time'), 'domain_id,marketplace_id'),
+        'domain_offers' => array(array('id', 'domain_id', 'offer_date', 'kind', 'amount', 'currency_id', 'marketplace_id', 'outcome',
+            'outcome_date', 'notes', 'revision', 'created_by', 'insert_time', 'update_time'), 'id', true),
+        'domain_transactions' => array(array('id', 'domain_id', 'type', 'transaction_date', 'amount', 'currency_id',
+            'booked_amount', 'booked_currency_id', 'years', 'paid_through', 'method', 'marketplace_id', 'source', 'offer_id',
+            'period_id', 'notes', 'revision', 'created_by', 'insert_time', 'update_time'), 'id', true));
+
+    // The domain investing part a table belongs to (see DomainInvesting::TABLES)
+    protected static function investingPart($table)
+    {
+        foreach (DomainInvesting::TABLES as $part => $part_tables) {
+            if (in_array($table, $part_tables, true)) return $part;
+        }
+        return DomainInvesting::FOR_SALE;
+    }
+
+    /*
+     * Domain investing (part 1, the for-sale details, part 2, the offers log, part 3, Profit and Loss's ledger, and part 4,
+     * Renew or Drop's decision columns, see DomainInvesting) after a restore of a 5.01.0 or later database.
+     * An older one is left alone: the next Upgrade Database drops and creates the tables as leftovers, and
+     * DomainInvesting::isAvailable() is false until then, so no stale row is ever read.
+     * - Each new column (DomainInvesting::COLUMN_DEFINITIONS) is repaired as healthCleanup() repairs its own: added when
+     *   missing, and changed back to its shape, step by step, only when every saved value fits. A part whose version
+     *   (DomainInvesting::PART_VERSIONS) is later than the restored database's is left alone. A renewal decision
+     *   without its expiry date or the day it was set (restored from a dump missing that column) is cleared to
+     *   Undecided, with a notice, since it can't be matched to a renewal.
+     * - Each table (marketplaces, domain_listings, domain_offers, and domain_transactions) is decided as hostingLinksCleanup() decides its own: with a saved
+     *   result, its rows are kept only when the import succeeded, the dump created the table, the table has its columns
+     *   (those DomainInvesting::COLUMN_SHAPES lists in their expected shapes) and unique key, is one inserts can rely on
+     *   (DomainHealth::tableIsSound()), and either there was no manifest or the manifest's row count matches. The decisions are saved in
+     *   the result under 'investing_kept', so a retry makes the same choice. The listings are kept only when the
+     *   marketplaces and domains came from the same dump too, as subdomainsCleanup() requires of its own tables, and the
+     *   offers only when the domains did (a saved decision from before the offers log has none for them, so they're
+     *   emptied), and the same for the ledger (a saved decision from before the ledger has none for it either). Kept offers
+     *   and ledger rows whose marketplaces weren't kept are set to Direct or none (0), kept ledger rows whose offers weren't
+     *   kept lose their offer link, and administrators are told. Otherwise
+     *   the table is emptied (or created
+     *   empty when it's missing or misshapen) and administrators are told. With no saved result, the marketplaces are left,
+     *   but domain_listings is emptied, since its links are published, and a listing left from the overwritten database
+     *   could pair a restored domain with another domain's buy link. domain_offers is emptied too, since an offer left
+     *   from the overwritten database could be shown against another domain, and domain_transactions, since a row left from
+     *   the overwritten database could add another install's money to a restored domain's figures.
+     * - Then listings whose domain or marketplace no longer exists are deleted, and offers whose domain no longer exists,
+     *   while an offer whose marketplace no longer exists is kept as Direct. Ledger rows whose domain no longer exists are
+     *   deleted, and a kept row's marketplace, offer link (an offer that's gone or another domain's), and Sale period link
+     *   (a row that's gone or isn't a Purchase of the same domain) are cleared to 0, with no revision or history entry
+     *   (every form drawn before the restore is refused by the restore generation anyway).
+     * Returns the notices. A database error throws, as the other recovery steps' errors do.
+     */
+    public static function investingCleanup(\PDO $pdo, $restore_id)
+    {
+        $version = self::restoredVersion($pdo);
+        if ($version === null || version_compare($version, DomainInvesting::AVAILABLE_FROM, '<')) return array();
+
+        $tables = array_map('strtolower', $pdo->query("
+            SELECT TABLE_NAME
+            FROM INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME IN ('domains', 'settings', 'user_settings', 'marketplaces', 'domain_listings', 'domain_offers', 'domain_transactions')")->fetchAll(\PDO::FETCH_COLUMN));
+
+        // The new columns on existing tables, repaired as healthCleanup() repairs its own
+        $added = 0;
+        $left = array();
+        $mode = (string) $pdo->query("SELECT @@SESSION.sql_mode")->fetchColumn();
+        $pdo->exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
+        try {
+            foreach (DomainInvesting::COLUMN_DEFINITIONS as $part => $part_tables) foreach ($part_tables as $table => $columns) {
+                // A part that comes with a later version than the restored one (DomainInvesting::PART_VERSIONS) is left
+                // out, so its columns are never added to an older database, and it stays off until Upgrade Database
+                if (version_compare($version, DomainInvesting::PART_VERSIONS[$part] ?? DomainInvesting::AVAILABLE_FROM, '<')) continue;
+                if (!in_array($table, $tables, true)) continue;
+                foreach ($columns as $column => $definition) {
+                    list($type_sql, $default_sql, , $fits) = $definition;
+                    $shape = DomainInvesting::COLUMN_SHAPES[$part][$table][$column];
+                    $have = self::columnShape($pdo, $table, $column);
+                    if ($have === null) {
+                        $pdo->exec("ALTER TABLE `" . $table . "` ADD `" . $column . "` " . $type_sql . " NOT NULL DEFAULT " . $default_sql);
+                        $added++;
+                        continue;
+                    }
+                    if ($have === $shape) continue;
+                    if ($have[0] !== $shape[0]) {
+                        $unfit = (int) $pdo->query("
+                            SELECT COUNT(*)
+                            FROM `" . $table . "`
+                            WHERE `" . $column . "` IS NOT NULL
+                              AND NOT (" . $fits . ")")->fetchColumn();
+                        if ($unfit > 0) {
+                            $left[] = $table . '.' . $column;
+                            continue;
+                        }
+                    }
+                    try {
+                        if ($have[0] !== $shape[0]) {
+                            $pdo->exec("ALTER TABLE `" . $table . "` MODIFY `" . $column . "` " . $type_sql . " NULL DEFAULT " . $default_sql);
+                        }
+                        $pdo->exec("UPDATE `" . $table . "` SET `" . $column . "` = " . $default_sql . " WHERE `" . $column . "` IS NULL");
+                        $pdo->exec("ALTER TABLE `" . $table . "` MODIFY `" . $column . "` " . $type_sql . " NOT NULL DEFAULT " . $default_sql);
+                    } catch (\PDOException $e) {
+                        if (!self::isDataError($e)) throw $e;
+                        $left[] = $table . '.' . $column;
+                    }
+                }
+            }
+        } finally {
+            $stmt = $pdo->prepare("SET SESSION sql_mode = :mode");
+            $stmt->bindValue('mode', $mode, \PDO::PARAM_STR);
+            $stmt->execute();
+        }
+        /*
+         * A Renew or Drop decision restored without its expiry date or the day it was set (a dump missing one of those
+         * columns, which was just added empty) can't be matched to a renewal, so it's cleared to Undecided rather than
+         * shown for the wrong date. It's worked out from the rows, never from what this run added, so a retry after an
+         * interrupted restore clears the same rows. Every decision the app saves has both dates.
+         */
+        $decisions_cleared = 0;
+        // Only once the three columns are in their shape (one left as it was, with values that don't fit, can't take the
+        // write, and the part stays off until it's repaired)
+        $decision_left = array_filter($left, function ($column) {
+            return strpos($column, 'domains.renewal_decision') === 0;
+        });
+        if (in_array('domains', $tables, true) && !$decision_left
+            && !version_compare($version, DomainInvesting::PART_VERSIONS[DomainInvesting::DECISION], '<')) {
+            $decisions_cleared = (int) $pdo->exec("UPDATE `domains` SET `renewal_decision` = '" . RenewalDecision::UNDECIDED
+                . "', `renewal_decision_expiry` = '" . DomainInvesting::NOT_SET . "', `renewal_decision_date` = '" . DomainInvesting::NOT_SET
+                . "' WHERE `renewal_decision` <> '" . RenewalDecision::UNDECIDED . "' AND (`renewal_decision_expiry` <= '"
+                . DomainInvesting::NOT_SET . "' OR `renewal_decision_date` <= '" . DomainInvesting::NOT_SET . "')");
+        }
+        if ($added > 0 || $left) {
+            (new Log('restore'))->warning('Domain investing columns repaired after a restore', array('Added' => $added,
+                'Left as they are' => implode(', ', $left)));
+        }
+
+        // Each table's shape: its columns and its unique key
+        $shape_ok = array();
+        foreach (self::INVESTING_TABLE_SHAPES as $table => $expected) {
+            $stmt = $pdo->prepare("
+                SELECT COLUMN_NAME
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = :table_name");
+            $stmt->bindValue('table_name', $table, \PDO::PARAM_STR);
+            $stmt->execute();
+            $have = array_map('strtolower', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+            $stmt->closeCursor();
+            $ok = $have && !array_diff($expected[0], $have);
+            if ($ok) {
+                $stmt = $pdo->prepare("
+                    SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX)
+                    FROM INFORMATION_SCHEMA.STATISTICS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = :table_name
+                      AND NON_UNIQUE = 0
+                    GROUP BY INDEX_NAME");
+                $stmt->bindValue('table_name', $table, \PDO::PARAM_STR);
+                $stmt->execute();
+                $unique = array_map('strtolower', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+                $stmt->closeCursor();
+                $ok = in_array($expected[1], $unique, true) && (empty($expected[2]) || $unique === array($expected[1]));
+            }
+            // and the columns the code reads and writes in the shapes DomainInvesting::isAvailable() expects, so a table
+            // it would refuse is created again rather than leaving the whole feature off
+            if ($ok) {
+                $ok = DomainHealth::shapeProblems($pdo, array($table => DomainInvesting::COLUMN_SHAPES[self::investingPart($table)][$table])) === array();
+            }
+            // and one inserts can rely on (DomainHealth::tableIsSound()): InnoDB, since its writes roll back with the
+            // domain's, its primary key on an id that's AUTO_INCREMENT (an id with a default would take the same value
+            // twice), and no other column an insert would fail on (the offers' other unique indexes are checked above)
+            if ($ok) {
+                $ok = DomainHealth::tableIsSound($pdo, $table, 'id', array_values(array_diff($expected[0], array('id'))), true);
+            }
+            $shape_ok[$table] = $ok;
+        }
+
+        // Whether each table's rows are the backup's own (decided once, and saved, so a retry makes the same choice)
+        $result = self::readResult($restore_id, true);
+        if ($result !== null) {
+            if (is_array($result['investing_kept'] ?? null)) {
+                $kept = array();
+                foreach (array_keys(self::INVESTING_TABLE_SHAPES) as $table) $kept[$table] = !empty($result['investing_kept'][$table]);
+            } else {
+                $manifest = $result['manifest'] ?? null;
+                $from_dump = function ($table) use ($pdo, $result, $manifest, $tables) {
+                    if (empty($result['import_ok']) || !in_array($table, (array) ($result['tables'] ?? array()), true)) return false;
+                    if (!in_array($table, $tables, true)) return false;
+                    if (!is_array($manifest)) return true;
+                    return array_key_exists($table, $manifest)
+                        && (int) $pdo->query("SELECT count(*) FROM `" . $table . "`")->fetchColumn() === (int) $manifest[$table];
+                };
+                // A listing pairs a domain with a marketplace, so it's kept only when both of those came from the dump
+                // too (a partial dump with listings but not domains could pair a buy link with another domain)
+                $kept = array('marketplaces' => $shape_ok['marketplaces'] && $from_dump('marketplaces'));
+                $kept['domain_listings'] = $shape_ok['domain_listings'] && $from_dump('domain_listings') && $kept['marketplaces']
+                    && $from_dump('domains');
+                // An offer belongs to a domain, so it's kept only when the domains came from the dump too (its marketplace
+                // is cleared below when the marketplaces didn't)
+                $kept['domain_offers'] = $shape_ok['domain_offers'] && $from_dump('domain_offers') && $from_dump('domains');
+                // A ledger row belongs to a domain too, so it's kept only when the domains came from the dump (its
+                // marketplace and offer links are cleared below when those didn't)
+                $kept['domain_transactions'] = $shape_ok['domain_transactions'] && $from_dump('domain_transactions')
+                    && $from_dump('domains');
+                if (!self::writeResult($result + array('investing_kept' => $kept))) {
+                    throw new \RuntimeException("The restore's clean-up decision couldn't be saved in the temp folder");
+                }
+            }
+        } else {
+            $kept = array('marketplaces' => true, 'domain_listings' => false, 'domain_offers' => false,
+                'domain_transactions' => false);
+        }
+
+        $notices = array();
+        if ($decisions_cleared > 0) {
+            $notices[] = sprintf(ngettext("%s domain's renewal decision couldn't be restored with its expiry date, so it's Undecided. Choose again on Renew or Drop.",
+                "%s domains' renewal decisions couldn't be restored with their expiry dates, so they're Undecided. Choose again on Renew or Drop.",
+                $decisions_cleared), number_format($decisions_cleared));
+        }
+        foreach (array_keys(self::INVESTING_TABLE_SHAPES) as $table) {
+            if (!$shape_ok[$table]) {
+                $pdo->exec("DROP TABLE IF EXISTS `" . $table . "`");
+                $pdo->exec(DomainInvesting::tableSql($table));
+            } elseif (!$kept[$table]) {
+                $pdo->exec("DELETE FROM `" . $table . "`");
+            }
+        }
+        if (!$shape_ok['marketplaces'] || !$kept['marketplaces']) {
+            $notices[] = _("The marketplaces couldn't be restored, so the Marketplaces list is empty, and no domain is listed on one. Add them again under Assets -> Marketplaces.");
+        } elseif (!$shape_ok['domain_listings'] || !$kept['domain_listings']) {
+            $notices[] = _("The domains' marketplace listings couldn't be restored, so no domain is listed on a marketplace. List them again on each domain's edit page or with the Bulk Updater.");
+        }
+        if (!$shape_ok['domain_offers'] || !$kept['domain_offers']) {
+            $notices[] = _("The domains' offers couldn't be restored, so no domain has any offers or inquiries. Add them again on each domain's edit page.");
+        } elseif (!$shape_ok['marketplaces'] || !$kept['marketplaces']) {
+            // The kept offers' marketplace ids may name the overwritten database's marketplaces
+            $cleared = $pdo->exec("UPDATE domain_offers SET marketplace_id = 0 WHERE marketplace_id <> 0");
+            if ($cleared > 0) {
+                $notices[] = _("The offers' marketplaces couldn't be restored, so every offer is shown as Direct. Change them on each offer's page if needed.");
+            }
+        }
+
+        if (!$shape_ok['domain_transactions'] || !$kept['domain_transactions']) {
+            $notices[] = _("The domains' Profit and Loss entries couldn't be restored, so no domain has any. Add them again on each domain's edit page.");
+        } else {
+            // The kept rows' marketplace and offer ids may name the overwritten database's rows
+            $cleared = 0;
+            if (!$shape_ok['marketplaces'] || !$kept['marketplaces']) {
+                $cleared += $pdo->exec("UPDATE domain_transactions SET marketplace_id = 0 WHERE marketplace_id <> 0");
+            }
+            if (!$shape_ok['domain_offers'] || !$kept['domain_offers']) {
+                $cleared += $pdo->exec("UPDATE domain_transactions SET offer_id = 0 WHERE offer_id <> 0");
+            }
+            if ($cleared > 0) {
+                $notices[] = _("Some Profit and Loss entries' marketplaces or offers couldn't be restored, so they were cleared from those entries. Check them on each domain's edit page if needed.");
+            }
+        }
+
+        // Listings whose domain or marketplace no longer exists
+        if (in_array('domains', $tables, true)) {
+            $pdo->exec("
+                DELETE FROM domain_listings
+                WHERE NOT EXISTS (SELECT 1 FROM domains AS d WHERE d.id = domain_listings.domain_id)
+                   OR NOT EXISTS (SELECT 1 FROM marketplaces AS m WHERE m.id = domain_listings.marketplace_id)");
+            // Offers whose domain no longer exists, and an offer whose marketplace no longer exists is kept as Direct
+            $pdo->exec("
+                DELETE FROM domain_offers
+                WHERE NOT EXISTS (SELECT 1 FROM domains AS d WHERE d.id = domain_offers.domain_id)");
+            // Ledger rows whose domain no longer exists
+            $pdo->exec("
+                DELETE FROM domain_transactions
+                WHERE NOT EXISTS (SELECT 1 FROM domains AS d WHERE d.id = domain_transactions.domain_id)");
+        }
+        // A ledger row's links that no longer name a row of its own domain: its marketplace, its offer (only a link to
+        // its own domain's offer is kept), and a Sale's period (a Purchase row of the same domain)
+        $pdo->exec("
+            UPDATE domain_transactions
+            SET marketplace_id = 0
+            WHERE marketplace_id <> 0
+              AND NOT EXISTS (SELECT 1 FROM marketplaces AS m WHERE m.id = domain_transactions.marketplace_id)");
+        $pdo->exec("
+            UPDATE domain_transactions
+            SET offer_id = 0
+            WHERE offer_id <> 0
+              AND NOT EXISTS (SELECT 1 FROM domain_offers AS o WHERE o.id = domain_transactions.offer_id
+                  AND o.domain_id = domain_transactions.domain_id)");
+        $pdo->exec("
+            UPDATE domain_transactions AS dt
+            LEFT JOIN domain_transactions AS p ON p.id = dt.period_id AND p.domain_id = dt.domain_id AND p.type = '"
+                . DomainLedger::TYPE_PURCHASE . "'
+            SET dt.period_id = 0
+            WHERE dt.period_id <> 0
+              AND p.id IS NULL");
+        $pdo->exec("
+            UPDATE domain_offers
+            SET marketplace_id = 0
+            WHERE marketplace_id <> 0
+              AND NOT EXISTS (SELECT 1 FROM marketplaces AS m WHERE m.id = domain_offers.marketplace_id)");
+
+        DomainInvesting::resetAvailable();
+        return $notices;
+    }
+
+    /*
+     * The Sign-in Log after any restore (see SignInLog), before anyone can sign in again. The restore only runs the
+     * backup's own statements, so a backup without the table would leave the replaced database's rows, whose user ids
+     * could point at other accounts. The restored table is kept only when the restore's verdict found the backup complete
+     * (decidedReason() is ''), the import finished, the dump created the table and its manifest has an entry for it, the
+     * table has every column SignInLog::tableSql() makes, and its row count matches the manifest. The decision is saved in
+     * the restore's result ('log_kept') before anything changes, so a retry makes the same choice. With no result at all
+     * (Finish Restore after an interruption before the importer saved it), the log is always discarded. A discarded log
+     * is dropped, and created empty only when the restored version has it (an older one gets it from the upgrade). A kept
+     * log loses every row past the retention setting, so an old backup can't bring back entries past it: pruned in place
+     * when its definition is SignInLog::tableSql()'s (as a backup DomainMOD made always is), or otherwise rebuilt (see
+     * rebuildSignInLog()), so a hand-edited table can't stop new rows being written. A rebuild that fails keeps the
+     * imported table and throws, so Finish Restore can retry the step.
+     */
+    public static function signInLogCleanup(\PDO $pdo, $restore_id)
+    {
+        $result = self::readResult($restore_id, true);
+        if ($result !== null && array_key_exists('log_kept', $result)) {
+            $kept = (bool) $result['log_kept'];
+        } elseif ($result !== null) {
+            $columns = self::tableColumns($pdo, $GLOBALS['dbname'] ?? '');
+            $reason = self::decidedReason($result, function () use ($pdo, $result, $columns) {
+                return self::reason($pdo, $result, $columns);
+            });
+            $manifest = $result['manifest'] ?? null;
+            $kept = $reason === '' && !empty($result['import_ok'])
+                && in_array('sign_in_log', (array) ($result['tables'] ?? array()), true)
+                && is_array($manifest) && array_key_exists('sign_in_log', $manifest)
+                && isset($columns['sign_in_log']) && !array_diff(SignInLog::COLUMNS, $columns['sign_in_log']);
+            if ($kept) {
+                $kept = (int) $pdo->query("SELECT count(*) FROM `sign_in_log`")->fetchColumn() === (int) $manifest['sign_in_log'];
+            }
+            if (!self::writeResult($result + array('log_kept' => $kept))) {
+                throw new \RuntimeException("The restore's clean-up decision couldn't be saved in the temp folder");
+            }
+        } else {
+            $kept = false;
+        }
+
+        $version = self::restoredVersion($pdo);
+        $has_log = $version !== null && version_compare($version, SignInLog::AVAILABLE_FROM, '>=');
+        SignInLog::resetAvailable();
+        // Leftovers from an interrupted run (a rebuild stopped after its swap leaves the unpruned rows in sign_in_log_old)
+        $pdo->exec("DROP TABLE IF EXISTS `sign_in_log_check`");
+        $pdo->exec("DROP TABLE IF EXISTS `sign_in_log_rebuild`");
+        $pdo->exec("DROP TABLE IF EXISTS `sign_in_log_old`");
+        if ($kept && $has_log) {
+            if (self::signInLogMatches($pdo)) {
+                // (a retention setting that can't be read removes nothing, rather than guessing)
+                $days = SignInLog::retentionDays($pdo, null);
+                if ($days !== null) {
+                    $stmt = $pdo->prepare("DELETE FROM sign_in_log WHERE last_time < :cutoff");
+                    $stmt->bindValue('cutoff', SignInLog::stamp(time() - $days * 86400), \PDO::PARAM_STR);
+                    $stmt->execute();
+                }
+            } else {
+                self::rebuildSignInLog($pdo);
+            }
+        }
+        if (!$kept) {
+            $pdo->exec("DROP TABLE IF EXISTS `sign_in_log`");
+            if ($has_log) $pdo->exec(SignInLog::tableSql());
+        }
+        SignInLog::resetAvailable();
+    }
+
+    // The columns' definitions of $table (type, nullability, default, and extra, in order), from INFORMATION_SCHEMA
+    protected static function columnDefinitions(\PDO $pdo, $table)
+    {
+        $stmt = $pdo->prepare("
+            SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, CHARACTER_SET_NAME, COLLATION_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = :table_name
+            ORDER BY ORDINAL_POSITION");
+        $stmt->bindValue('table_name', $table, \PDO::PARAM_STR);
+        $stmt->execute();
+        $rows = $stmt->fetchAll(\PDO::FETCH_NUM);
+        $stmt->closeCursor();
+        return $rows;
+    }
+
+    // The indexes of $table (name, uniqueness, and columns, in order), from INFORMATION_SCHEMA
+    protected static function indexDefinitions(\PDO $pdo, $table)
+    {
+        $stmt = $pdo->prepare("
+            SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART, INDEX_TYPE
+            FROM INFORMATION_SCHEMA.STATISTICS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = :table_name
+            ORDER BY INDEX_NAME, SEQ_IN_INDEX");
+        $stmt->bindValue('table_name', $table, \PDO::PARAM_STR);
+        $stmt->execute();
+        $rows = $stmt->fetchAll(\PDO::FETCH_NUM);
+        $stmt->closeCursor();
+        return $rows;
+    }
+
+    // The storage engine of $table, from INFORMATION_SCHEMA
+    protected static function tableEngine(\PDO $pdo, $table)
+    {
+        $stmt = $pdo->prepare("
+            SELECT ENGINE
+            FROM INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = :table_name");
+        $stmt->bindValue('table_name', $table, \PDO::PARAM_STR);
+        $stmt->execute();
+        $engine = $stmt->fetchColumn();
+        $stmt->closeCursor();
+        return is_string($engine) ? strtolower($engine) : '';
+    }
+
+    // Whether the restored sign_in_log's columns, indexes, and storage engine are defined as SignInLog::tableSql() defines
+    // them (compared with an empty sign_in_log_check made from it, then dropped)
+    protected static function signInLogMatches(\PDO $pdo)
+    {
+        $pdo->exec("DROP TABLE IF EXISTS `sign_in_log_check`");
+        $pdo->exec(str_replace('CREATE TABLE IF NOT EXISTS `sign_in_log`', 'CREATE TABLE `sign_in_log_check`', SignInLog::tableSql()));
+        try {
+            return self::columnDefinitions($pdo, 'sign_in_log') === self::columnDefinitions($pdo, 'sign_in_log_check')
+                && self::indexDefinitions($pdo, 'sign_in_log') === self::indexDefinitions($pdo, 'sign_in_log_check')
+                && self::tableEngine($pdo, 'sign_in_log') === self::tableEngine($pdo, 'sign_in_log_check');
+        } finally {
+            $pdo->exec("DROP TABLE IF EXISTS `sign_in_log_check`");
+        }
+    }
+
+    /*
+     * A kept Sign-in Log's rows within the retention setting (every row when it can't be read), copied into
+     * sign_in_log_rebuild (made from SignInLog::tableSql()), which is swapped in with one RENAME TABLE before the old table
+     * is dropped. Leftovers from an interrupted run are dropped first, so a retry starts over (the swap is atomic, so
+     * sign_in_log is always there).
+     */
+    protected static function rebuildSignInLog(\PDO $pdo)
+    {
+        $pdo->exec("DROP TABLE IF EXISTS `sign_in_log_rebuild`");
+        $pdo->exec("DROP TABLE IF EXISTS `sign_in_log_old`");
+        $pdo->exec(str_replace('CREATE TABLE IF NOT EXISTS `sign_in_log`', 'CREATE TABLE `sign_in_log_rebuild`', SignInLog::tableSql()));
+        $columns = '`' . implode('`, `', SignInLog::COLUMNS) . '`';
+        // (a retention setting that can't be read copies every row, rather than guessing)
+        $days = SignInLog::retentionDays($pdo, null);
+        $stmt = $pdo->prepare("
+            INSERT INTO `sign_in_log_rebuild` (" . $columns . ")
+            SELECT " . $columns . "
+            FROM `sign_in_log`" . ($days !== null ? "
+            WHERE last_time >= :cutoff" : ''));
+        if ($days !== null) $stmt->bindValue('cutoff', SignInLog::stamp(time() - $days * 86400), \PDO::PARAM_STR);
+        $stmt->execute();
+        $pdo->exec("RENAME TABLE `sign_in_log` TO `sign_in_log_old`, `sign_in_log_rebuild` TO `sign_in_log`");
+        $pdo->exec("DROP TABLE `sign_in_log_old`");
+    }
+
+    /*
+     * The sign-in limits after any restore (see SignInLimit): no lock from before the restore survives it. The table is
+     * always dropped and, when the restored version has it, created again empty from SignInLimit::tableSql(), whatever
+     * the dump held (a missing table, or one with another definition), so the limits find the table they expect. The
+     * limits' keying secret (settings.sign_in_limit_key) is added when it's missing and filled when it isn't 64
+     * lowercase hexadecimal characters, so a damaged key can't leave every check failing open. Running it twice changes
+     * nothing more.
+     */
+    public static function signInLimitsCleanup(\PDO $pdo)
+    {
+        $pdo->exec("DROP TABLE IF EXISTS `sign_in_limits`");
+        $version = self::restoredVersion($pdo);
+        if ($version !== null && version_compare($version, SignInLimit::AVAILABLE_FROM, '>=')) {
+            $pdo->exec(SignInLimit::tableSql());
+            $stmt = $pdo->query("
+                SELECT COUNT(*)
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'settings'
+                  AND COLUMN_NAME = 'sign_in_limit_key'");
+            $key_exists = (int) $stmt->fetchColumn() > 0;
+            $stmt->closeCursor();
+            if (!$key_exists) {
+                $pdo->exec("ALTER TABLE `settings` ADD `sign_in_limit_key` CHAR(64) CHARACTER SET utf8 COLLATE utf8_bin NOT NULL DEFAULT ''");
+            }
+            $stmt = $pdo->prepare("
+                UPDATE settings
+                SET sign_in_limit_key = :sign_in_limit_key
+                WHERE sign_in_limit_key IS NULL
+                   OR sign_in_limit_key NOT REGEXP '^[0-9a-f]{64}$'");
+            $stmt->bindValue('sign_in_limit_key', bin2hex(random_bytes(32)), \PDO::PARAM_STR);
+            $stmt->execute();
+        }
+        SignInLimit::resetAvailable();
+    }
+
+    /*
+     * The calendar feeds after any restore (see CalendarFeed): no feed from before the restore survives it, so a leaked
+     * address that was reset or turned off after the backup was taken can't start working again. The table is always
+     * dropped and, when the restored version has it, created again empty from CalendarFeed::tableSql(), whatever the
+     * dump held (rows from a hand-edited dump, or another definition). When the restored version has feeds and settings
+     * has no allow_calendar_feeds column (a hand-edited dump), it's added with its default, off. A column that's there
+     * keeps its restored value. Running it twice changes nothing more.
+     */
+    public static function calendarFeedsCleanup(\PDO $pdo)
+    {
+        $pdo->exec("DROP TABLE IF EXISTS `calendar_feeds`");
+        $version = self::restoredVersion($pdo);
+        if ($version !== null && version_compare($version, CalendarFeed::AVAILABLE_FROM, '>=')) {
+            $pdo->exec(CalendarFeed::tableSql());
+            $stmt = $pdo->query("
+                SELECT COUNT(*)
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'settings'
+                  AND COLUMN_NAME = 'allow_calendar_feeds'");
+            $setting_exists = (int) $stmt->fetchColumn() > 0;
+            $stmt->closeCursor();
+            if (!$setting_exists) {
+                $pdo->exec("ALTER TABLE `settings` ADD `allow_calendar_feeds` TINYINT(1) NOT NULL DEFAULT '0'");
+            }
+        }
+        CalendarFeed::resetAvailable();
+    }
+
+    /*
+     * The Task Scheduler's result columns after a restore of a 5.01.0 or later database (an older one is left to the next
+     * Upgrade Database, and Scheduler::hasTaskResults() is false until then). An import that died part-way can leave a
+     * restored 5.0.0-shaped scheduler, settings, or user_settings table beside a 5.01.0 settings row, so each column in
+     * Scheduler::TASK_RESULT_COLUMNS that's missing from a table that's there is added with its default (no result, no
+     * failures, no attempt, no day sent, and no pause), as a new install has it. A column that's there keeps its restored
+     * value. Running it twice changes nothing more. A database error throws, as the other recovery steps' errors do.
+     */
+    public static function schedulerResultsCleanup(\PDO $pdo)
+    {
+        $version = self::restoredVersion($pdo);
+        if ($version === null || version_compare($version, Scheduler::TASK_RESULTS_DB_VERSION, '<')) return;
+
+        $tables = array_map('strtolower', $pdo->query("
+            SELECT TABLE_NAME
+            FROM INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME IN ('scheduler', 'settings', 'user_settings')")->fetchAll(\PDO::FETCH_COLUMN));
+
+        foreach (Scheduler::TASK_RESULT_COLUMNS as $task_result_column) {
+            list($table, $column, $definition) = $task_result_column;
+            if (!in_array($table, $tables, true) || self::columnShape($pdo, $table, $column) !== null) continue;
+            $pdo->exec("ALTER TABLE `" . $table . "` ADD `" . $column . "` " . $definition);
+        }
     }
 
     /*
@@ -1530,6 +2094,240 @@ class RestoreRecovery
         }
 
         LiveDns::resetAvailable();
+    }
+
+    /*
+     * Domain health and redirect checks after a restore of a 5.01.0 or later database (an older one is left to the next
+     * Upgrade Database, and DomainHealth::isAvailable() is false until then). Each step runs only when its parent table
+     * is there, so an interrupted import never makes Finish Restore fail on every retry:
+     * - domain_redirect_check is dropped and created again empty in its exact shape, since its results may describe the
+     *   overwritten database (and a restored table may differ in ways the shape checks don't compare, such as a character
+     *   set), so every redirect is checked again on the next runs,
+     * - each new column (DomainHealth::COLUMN_SHAPES) that's missing is added with its default, and one restored in
+     *   another shape is changed back, but only when every saved value fits: first to the expected type allowing NULL,
+     *   then any NULL set to the default, then NOT NULL with the default, each step with strict mode on and only when
+     *   the column isn't at that step's shape yet, so a retry resumes where an earlier attempt stopped. A column whose
+     *   values don't fit, or that a step refuses for its data, is logged and left as it is (health stays unavailable
+     *   until someone fixes it),
+     * - and the Check Redirects task's scheduler row is added when it's missing, keeping an existing row's settings.
+     * A database error throws, as the other recovery steps' errors do.
+     */
+    public static function healthCleanup(\PDO $pdo)
+    {
+        $version = self::restoredVersion($pdo);
+        if ($version === null || version_compare($version, DomainHealth::AVAILABLE_FROM, '<')) return;
+
+        $tables = $pdo->query("
+            SELECT TABLE_NAME
+            FROM INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME IN ('domains', 'settings', 'user_settings', 'scheduler', 'domain_redirect_check')")->fetchAll(\PDO::FETCH_COLUMN);
+        $tables = array_map('strtolower', $tables);
+
+        $added = 0;
+        $left = array();
+        $mode = (string) $pdo->query("SELECT @@SESSION.sql_mode")->fetchColumn();
+        $pdo->exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
+        try {
+            foreach (DomainHealth::COLUMN_SHAPES as $table => $columns) {
+                if (!in_array($table, $tables, true)) continue;
+                foreach ($columns as $column => $shape) {
+                    list($type_sql, $default_sql, $fits) = DomainHealth::COLUMN_DEFINITIONS[$table][$column];
+                    $have = self::columnShape($pdo, $table, $column);
+                    if ($have === null) {
+                        $pdo->exec("ALTER TABLE `" . $table . "` ADD `" . $column . "` " . $type_sql . " NOT NULL DEFAULT " . $default_sql);
+                        $added++;
+                        continue;
+                    }
+                    if ($have === $shape) continue;
+                    if ($have[0] !== $shape[0]) {
+                        $unfit = (int) $pdo->query("
+                            SELECT COUNT(*)
+                            FROM `" . $table . "`
+                            WHERE `" . $column . "` IS NOT NULL
+                              AND NOT (" . $fits . ")")->fetchColumn();
+                        if ($unfit > 0) {
+                            $left[] = $table . '.' . $column;
+                            continue;
+                        }
+                    }
+                    // A value that can't be converted (such as a character the new character set can't hold) fails a
+                    // strict MODIFY, which leaves the column as it was: it's logged and left, and the clean-up goes on
+                    try {
+                        if ($have[0] !== $shape[0]) {
+                            $pdo->exec("ALTER TABLE `" . $table . "` MODIFY `" . $column . "` " . $type_sql . " NULL DEFAULT " . $default_sql);
+                        }
+                        $pdo->exec("UPDATE `" . $table . "` SET `" . $column . "` = " . $default_sql . " WHERE `" . $column . "` IS NULL");
+                        $pdo->exec("ALTER TABLE `" . $table . "` MODIFY `" . $column . "` " . $type_sql . " NOT NULL DEFAULT " . $default_sql);
+                    } catch (\PDOException $e) {
+                        // Any other failure (such as a lock wait timeout) stops the clean-up, so a later recovery tries again
+                        if (!self::isDataError($e)) throw $e;
+                        $left[] = $table . '.' . $column;
+                    }
+                }
+            }
+        } finally {
+            $stmt = $pdo->prepare("SET SESSION sql_mode = :mode");
+            $stmt->bindValue('mode', $mode, \PDO::PARAM_STR);
+            $stmt->execute();
+        }
+
+        if ($added > 0 || $left) {
+            (new Log('restore'))->warning('Domain health columns repaired after a restore', array('Added' => $added,
+                'Left as they are' => implode(', ', $left)));
+        }
+
+        DomainHealth::resetAvailable();
+        RedirectCheck::resetAvailable();
+
+        // The check results never outlive a restore, so the table is always created again, empty and in its exact shape
+        // (character sets included, which the shape checks don't compare)
+        if (in_array('domains', $tables, true) && in_array('settings', $tables, true)) {
+            $pdo->exec("DROP TABLE IF EXISTS `domain_redirect_check`");
+            $pdo->exec(RedirectCheck::tableSql());
+        }
+
+        if (in_array('scheduler', $tables, true)) {
+            $exists = (int) $pdo->query("SELECT count(*) FROM scheduler WHERE slug = 'redirect-check'")->fetchColumn() > 0;
+            if (!$exists) {
+                $stmt = $pdo->prepare("
+                    INSERT INTO scheduler
+                    (`name`, description, `interval`, expression, slug, sort_order, is_running, active, `timezone`, next_run,
+                     insert_time)
+                     VALUES
+                    (:name, :description, 'Every 10 Minutes', '*/10 * * * *', 'redirect-check', '135', '0', '1', 'UTC',
+                     :next_run, :insert_time)");
+                $stmt->bindValue('name', RedirectCheck::TASK_NAME, \PDO::PARAM_STR);
+                $stmt->bindValue('description', RedirectCheck::TASK_DESCRIPTION, \PDO::PARAM_STR);
+                $stmt->bindValue('next_run', (new Scheduler())->getNextRun('*/10 * * * *', 'UTC'), \PDO::PARAM_STR);
+                $stmt->bindValue('insert_time', gmdate('Y-m-d H:i:s'), \PDO::PARAM_STR);
+                $stmt->execute();
+            }
+        }
+
+        DomainHealth::resetAvailable();
+        RedirectCheck::resetAvailable();
+    }
+
+    /*
+     * SSL order dates after a restore of a 5.01.0 or later database (an older one is left to the next Upgrade Database,
+     * and SslOrderDate::isAvailable() is false until then), built the same way as healthCleanup(), each step only when its
+     * table is there:
+     * - each new column (SslOrderDate::COLUMN_SHAPES) that's missing is added with its default, and one restored in
+     *   another shape is changed back only when every saved value fits, or logged and left as it is (order dates stay
+     *   unavailable until someone fixes it),
+     * - and once ssl_certs.order_expiry_date is a DATE column, any stored order date that's neither the empty 1970-01-01
+     *   nor a real date after it (one before 1970-01-01, such as a hand-edited 0000-00-00, one with a zero month or day,
+     *   such as 2027-01-00, or a day past its month's end, such as 2027-02-29, which a dump imported with a looser SQL
+     *   mode can hold) is set to the empty 1970-01-01, so no invalid date in a restored backup is ever read as a real
+     *   order date.
+     * The log entry says how many columns it added, which it left, and how many order dates it cleared. A database error
+     * throws, as the other recovery steps' errors do.
+     */
+    public static function sslOrderDateCleanup(\PDO $pdo)
+    {
+        $version = self::restoredVersion($pdo);
+        if ($version === null || version_compare($version, SslOrderDate::AVAILABLE_FROM, '<')) return;
+
+        $tables = $pdo->query("
+            SELECT TABLE_NAME
+            FROM INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME IN ('ssl_certs', 'user_settings')")->fetchAll(\PDO::FETCH_COLUMN);
+        $tables = array_map('strtolower', $tables);
+
+        $added = 0;
+        $left = array();
+        $cleared = 0;
+        $mode = (string) $pdo->query("SELECT @@SESSION.sql_mode")->fetchColumn();
+        $pdo->exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
+        try {
+            foreach (SslOrderDate::COLUMN_SHAPES as $table => $columns) {
+                if (!in_array($table, $tables, true)) continue;
+                foreach ($columns as $column => $shape) {
+                    list($type_sql, $default_sql, , $fits) = SslOrderDate::COLUMN_DEFINITIONS[$table][$column];
+                    $have = self::columnShape($pdo, $table, $column);
+                    if ($have === null) {
+                        $pdo->exec("ALTER TABLE `" . $table . "` ADD `" . $column . "` " . $type_sql . " NOT NULL DEFAULT " . $default_sql);
+                        $added++;
+                        continue;
+                    }
+                    if ($have === $shape) continue;
+                    if ($have[0] !== $shape[0]) {
+                        $unfit = (int) $pdo->query("
+                            SELECT COUNT(*)
+                            FROM `" . $table . "`
+                            WHERE `" . $column . "` IS NOT NULL
+                              AND NOT (" . $fits . ")")->fetchColumn();
+                        if ($unfit > 0) {
+                            $left[] = $table . '.' . $column;
+                            continue;
+                        }
+                    }
+                    try {
+                        if ($have[0] !== $shape[0]) {
+                            $pdo->exec("ALTER TABLE `" . $table . "` MODIFY `" . $column . "` " . $type_sql . " NULL DEFAULT " . $default_sql);
+                        }
+                        $pdo->exec("UPDATE `" . $table . "` SET `" . $column . "` = " . $default_sql . " WHERE `" . $column . "` IS NULL");
+                        $pdo->exec("ALTER TABLE `" . $table . "` MODIFY `" . $column . "` " . $type_sql . " NOT NULL DEFAULT " . $default_sql);
+                    } catch (\PDOException $e) {
+                        if (!self::isDataError($e)) throw $e;
+                        $left[] = $table . '.' . $column;
+                    }
+                }
+            }
+
+            // Only once the column is a DATE (a column left in another shape keeps order dates unavailable anyway)
+            $order_shape = self::columnShape($pdo, 'ssl_certs', 'order_expiry_date');
+            if ($order_shape !== null && $order_shape[0] === 'date') {
+                $cleared = (int) $pdo->exec("
+                    UPDATE ssl_certs
+                    SET order_expiry_date = '" . SslOrderDate::NOT_SET . "'
+                    WHERE order_expiry_date <> '" . SslOrderDate::NOT_SET . "'
+                      AND (order_expiry_date < '" . SslOrderDate::NOT_SET . "'
+                        OR MONTH(order_expiry_date) = 0
+                        OR DAYOFMONTH(order_expiry_date) = 0
+                        OR DAYOFMONTH(order_expiry_date) > DAYOFMONTH(LAST_DAY(order_expiry_date)))");
+            }
+        } finally {
+            $stmt = $pdo->prepare("SET SESSION sql_mode = :mode");
+            $stmt->bindValue('mode', $mode, \PDO::PARAM_STR);
+            $stmt->execute();
+        }
+
+        if ($added > 0 || $left || $cleared > 0) {
+            (new Log('restore'))->warning('SSL order date columns repaired after a restore', array('Added' => $added,
+                'Left as they are' => implode(', ', $left), 'Invalid order dates cleared' => $cleared));
+        }
+
+        SslOrderDate::resetAvailable();
+    }
+
+    // Whether a failed statement was refused for its data (SQLSTATE class 22, or MySQL's incorrect, truncated, too long,
+    // or out-of-range value errors), rather than for the server's state
+    protected static function isDataError(\PDOException $e)
+    {
+        $info = is_array($e->errorInfo) ? $e->errorInfo : array();
+        $state = (string) ($info[0] ?? $e->getCode());
+        return strpos($state, '22') === 0 || in_array((int) ($info[1] ?? 0), array(1264, 1265, 1366, 1406), true);
+    }
+
+    // A column's shape as DomainHealth::shapeProblems() compares it (type, nullability, default), or null when missing
+    protected static function columnShape(\PDO $pdo, $table, $column)
+    {
+        $stmt = $pdo->prepare("
+            SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = :table_name
+              AND COLUMN_NAME = :column_name");
+        $stmt->bindValue('table_name', $table, \PDO::PARAM_STR);
+        $stmt->bindValue('column_name', $column, \PDO::PARAM_STR);
+        $stmt->execute();
+        $row = $stmt->fetch(\PDO::FETCH_NUM);
+        $stmt->closeCursor();
+        if (!$row) return null;
+        return array(DomainHealth::normalizeType($row[0]), strtoupper((string) $row[1]), DomainHealth::normalizeDefault($row[2]));
     }
 
     /*

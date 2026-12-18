@@ -37,13 +37,13 @@ require_once DIR_INC . '/debug.inc.php';
 $system->authCheck();
 $system->checkAdminUser($_SESSION['s_is_admin'] ?? 0);
 $csrf = new DomainMOD\Csrf();
-$csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
+$csrf->checkPost(WEB_ROOT . '/admin/scheduler/');
 $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/'); // read-only users can't delete or change data
 $pdo = $deeb->cnxx;
 
-$a = $_REQUEST['a'] ?? '';
-$id = (int) ($_REQUEST['id'] ?? 0);
-$new_hour = $_REQUEST['new_hour'] ?? 0;
+$a = $_POST['a'] ?? '';
+$id = (int) ($_POST['id'] ?? 0);
+$new_hour = $_POST['new_hour'] ?? 0;
 
 // Disable All and Enable All take each task's lock themselves, and leave a running task as it is (see
 // Scheduler::disableAll()). The public demo doesn't offer them, since one click would change every task for every
@@ -68,6 +68,12 @@ if ($a == 'da' || $a == 'ea') {
     }
     list($type, $text) = DomainMOD\Scheduler::changeAllMessage($enable, $counts['changed'], $counts['running'], $counts['skipped']);
     $_SESSION['s_message_' . $type] = ($_SESSION['s_message_' . $type] ?? '') . $text . '<BR>';
+    // Once Enable All has turned on Find Missing SSL Certificates, it warns when cron.php's last run had a time limit
+    // too short for it (see DomainMOD\SslFind::timeLimitWarning())
+    $find_warning = $enable && !empty($counts['ssl_find_enabled']) ? DomainMOD\SslFind::timeLimitWarning($pdo) : '';
+    if ($find_warning !== '') {
+        $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . htmlspecialchars($find_warning, ENT_QUOTES, 'UTF-8') . '<BR>';
+    }
     header("Location: index.php");
     exit;
 
@@ -81,6 +87,16 @@ if (in_array($a, array('u', 'e', 'd'), true) && !$schedule->getTaskLock($id)) {
     exit;
 
 }
+
+// An attempt that was cut off (its process killed, or stopped by PHP's time limit) is recorded first, so the change
+// below wins over the old attempt's retry (see Scheduler::recoverInterrupted())
+if (in_array($a, array('u', 'e', 'd'), true)) $schedule->recoverInterrupted($id);
+
+// From 5.01.0, a new run time or turning a task on also clears any retry, so it can't carry an old day into the new
+// schedule (see Scheduler::nextRunAfter())
+$clear_retry = $schedule->hasTaskResults() ? ",
+            retries = '0',
+            scheduled_for = '1970-01-01 00:00:00'" : '';
 
 /*
  * Runs a task's prepared UPDATE as one administration action in the Change History (administrators only), capturing
@@ -139,7 +155,7 @@ if ($a == 'u') {
         UPDATE scheduler
         SET expression = :full_expression,
             `timezone` = :timezone,
-            next_run = :new_time_utc
+            next_run = :new_time_utc" . $clear_retry . "
         WHERE id = :id");
     $stmt->bindValue('full_expression', $full_expression, PDO::PARAM_STR);
     $stmt->bindValue('timezone', $timezone, PDO::PARAM_STR);
@@ -166,7 +182,7 @@ if ($a == 'u') {
         $stmt = $pdo->prepare("
             UPDATE scheduler
             SET active = '1',
-                next_run = :next_run
+                next_run = :next_run" . $clear_retry . "
             WHERE id = :id");
         $stmt->bindValue('next_run', $next_run, PDO::PARAM_STR);
         $stmt->bindValue('id', $id, PDO::PARAM_INT);
@@ -177,6 +193,14 @@ if ($a == 'u') {
         if (($task->slug ?? '') === DomainMOD\SslFindSuggestion::TASK_SLUG) DomainMOD\SslFindSuggestion::clear($pdo);
 
         $message = _('Task Enabled') . '<BR>';
+
+        // Turning on Find Missing SSL Certificates warns when cron.php's last run had a time limit too short for it, but
+        // only when this request turned it on, and never stops it being turned on, since a command-line cron set up
+        // later would work (see DomainMOD\SslFind::timeLimitWarning())
+        $find_warning = ($task->slug ?? '') === 'ssl-find' && (int) $task->active === 0 ? DomainMOD\SslFind::timeLimitWarning($pdo) : '';
+        if ($find_warning !== '') {
+            $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . htmlspecialchars($find_warning, ENT_QUOTES, 'UTF-8') . '<BR>';
+        }
 
     }
 

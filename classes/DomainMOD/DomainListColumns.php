@@ -47,13 +47,31 @@ class DomainListColumns extends ListColumns
         'category' => array('s_display_domain_category', array('cat.name')),
         'owner' => array('s_display_domain_owner', array('o.name')),
         'lock' => array('s_display_domain_lock', array('d.transfer_lock', 'd.epp_status_time')),
-        'live_dns' => array('s_display_domain_live_dns', array(LiveDns::LIST_SORT)));
+        'live_dns' => array('s_display_domain_live_dns', array(LiveDns::LIST_SORT)),
+        // The overall health's expression is written for the user's date, so it's filled in when the columns are built
+        'health' => array('s_display_domain_health', array()),
+        // The for-sale columns (from 5.01.0, see DomainInvesting). The prices sort by their converted value, written for
+        // the user's rates, so they're filled in when the columns are built.
+        'for_sale' => array('s_display_domain_for_sale', array('d.for_sale')),
+        'asking_price' => array('s_display_domain_asking_price', array()),
+        'min_offer' => array('s_display_domain_min_offer', array()),
+        'listed_on' => array('s_display_domain_listed_on', array(DomainInvesting::LISTED_SORT)),
+        // The offers log's columns (from 5.01.0, see DomainOffers): the number of offers and inquiries, the highest offer
+        // (converted for the user's rates, so it's filled in when the columns are built), and the latest one's date (no
+        // offers sorting first ascending)
+        'offers' => array('s_display_domain_offers', array(DomainOffers::COUNT_SQL)),
+        'highest_offer' => array('s_display_domain_highest_offer', array()),
+        'latest_offer' => array('s_display_domain_latest_offer', array(DomainOffers::LATEST_SQL)),
+        // Renew or Drop's current decision (see RenewalDecision), sorted by its state's name
+        'renewal_decision' => array('s_display_domain_renewal_decision', array()));
 
     // The session values the columns and cells read, copied by sessionCopy()
     const SESSION_KEYS = array('s_display_domain_expiry_date', 's_display_domain_fee', 's_display_domain_tld',
         's_display_domain_registrar', 's_display_domain_account', 's_display_domain_dns', 's_display_domain_ip',
         's_display_domain_host', 's_display_domain_category', 's_display_domain_owner', 's_display_domain_lock',
-        's_display_domain_live_dns', 's_cdf_data',
+        's_display_domain_live_dns', 's_display_domain_health', 's_display_domain_for_sale', 's_display_domain_asking_price',
+        's_display_domain_min_offer', 's_display_domain_listed_on', 's_display_domain_offers', 's_display_domain_highest_offer',
+        's_display_domain_latest_offer', 's_display_domain_renewal_decision', 's_cdf_data',
         's_default_currency', 's_default_currency_symbol', 's_default_currency_symbol_order',
         's_default_currency_symbol_space', 's_read_only');
 
@@ -93,7 +111,12 @@ class DomainListColumns extends ListColumns
             'tld' => _('TLD'), 'registrar' => _('Registrar'), 'account' => _('Account'), 'dns' => _('DNS'),
             // TRANSLATORS: A Domains list column heading: the hosting services each domain uses
             'ip' => _('IP'), 'service' => _('Hosting Services'), 'category' => _('Category'), 'owner' => _('Owner'),
-            'lock' => _('Transfer Lock'), 'live_dns' => _('Live DNS'));
+            'lock' => _('Transfer Lock'), 'live_dns' => _('Live DNS'), 'health' => _('Health'), 'for_sale' => _('For Sale'),
+            'asking_price' => _('Asking Price') . ' (' . ($settings['s_default_currency'] ?? '') . ')',
+            'min_offer' => _('Minimum Offer') . ' (' . ($settings['s_default_currency'] ?? '') . ')',
+            'listed_on' => _('Listed On'), 'offers' => _('Offers'),
+            'highest_offer' => _('Highest Offer') . ' (' . ($settings['s_default_currency'] ?? '') . ')',
+            'latest_offer' => _('Latest Offer'), 'renewal_decision' => _('Renewal Decision'));
         foreach (self::OPTIONAL as $key => $optional) {
             if (($settings[$optional[0]] ?? '') == '1') {
                 // The Transfer Lock column's columns come with the 4.27.0 database update, whatever the session says
@@ -102,11 +125,89 @@ class DomainListColumns extends ListColumns
                 if ($key === 'service' && !($hosting_available ?? self::hostingAvailable())) continue;
                 // The Live DNS column's table comes with the 4.27.0 database update
                 if ($key === 'live_dns' && !LiveDns::isAvailable()) continue;
+                // The Health column comes with the 5.01.0 database update. It sorts by severity, then by the list's usual
+                // tie-breakers, and with every check turned off it stays, showing a dash (sorted by domain).
+                if ($key === 'health') {
+                    if (!DomainHealth::isAvailable()) continue;
+                    $optional[1] = array(DomainHealth::listSort());
+                }
+                // The for-sale columns come with the 5.01.0 database update
+                if (in_array($key, array('for_sale', 'asking_price', 'min_offer', 'listed_on'), true)) {
+                    if (!self::forSaleAvailable()) continue;
+                    if ($key === 'asking_price' || $key === 'min_offer') {
+                        // Written for no user's rates until useSortUser() names the user (only the list's endpoint sorts)
+                        $optional[1] = DomainInvesting::priceSort($key, 0);
+                    }
+                }
+                // The offers log's columns come with it (see DomainOffers::isAvailable())
+                if (in_array($key, self::OFFER_COLUMNS, true)) {
+                    if (!self::offersAvailable()) continue;
+                    // Written for no user's rates until useSortUser() names the user (only the list's endpoint sorts)
+                    if ($key === 'highest_offer') $optional[1] = DomainOffers::highestSort(0);
+                }
+                // The Renewal Decision column comes with Renew or Drop's columns
+                if ($key === 'renewal_decision') {
+                    if (!self::decisionAvailable()) continue;
+                    $optional[1] = array(RenewalDecision::currentSql('d'));
+                }
                 $columns[] = array('key' => $key, 'title' => $titles[$key], 'sort' => $optional[1]);
             }
         }
 
         $this->columns = $this->withCustomFields($columns, $settings['s_cdf_data'] ?? array(), $fields);
+    }
+
+    // The offers log's columns (see DomainOffers)
+    const OFFER_COLUMNS = array('offers', 'highest_offer', 'latest_offer');
+
+    // The price and Highest Offer columns' sorts, written for the user whose rates convert them (see
+    // DomainInvesting::priceSort() and DomainOffers::highestSort()). The list's endpoint calls it before sortMap(), since
+    // the session copy doesn't carry the user.
+    public function useSortUser($user_id)
+    {
+        foreach ($this->columns as $index => $column) {
+            if ($column['key'] === 'asking_price' || $column['key'] === 'min_offer') {
+                $this->columns[$index]['sort'] = DomainInvesting::priceSort($column['key'], (int) $user_id);
+            }
+            if ($column['key'] === 'highest_offer') $this->columns[$index]['sort'] = DomainOffers::highestSort((int) $user_id);
+        }
+        return $this;
+    }
+
+    // Whether any of the offers log's columns is shown, so the list reads their values (see DomainList::withOffers())
+    public function hasOfferColumns()
+    {
+        return array_intersect(self::OFFER_COLUMNS, array_column($this->columns, 'key')) !== array();
+    }
+
+    // Whether the shared database has the offers log (a database that can't be asked counts as no)
+    protected static function offersAvailable()
+    {
+        try {
+            return DomainOffers::isAvailable();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    // Whether the shared database has Renew or Drop's columns (a database that can't be asked counts as no)
+    protected static function decisionAvailable()
+    {
+        try {
+            return RenewalDecision::isAvailable();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    // Whether the shared database has the for-sale columns (a database that can't be asked counts as no)
+    protected static function forSaleAvailable()
+    {
+        try {
+            return DomainInvesting::isAvailable();
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     // Whether the shared database has hosting links (a database that can't be asked counts as no)
@@ -144,6 +245,7 @@ class DomainListColumns extends ListColumns
                 // Any of a domain's services, as a positive EXISTS: an excluded word negates the whole group, so a domain
                 // with no services isn't hidden by one, and one on Mail Host is hidden by "!mail"
                 case 'service': $exists[] = self::SERVICE_SEARCH; break;
+                case 'listed_on': $exists[] = DomainInvesting::LISTED_SEARCH; break;
                 case 'category': $encoded[] = 'cat.name'; break;
                 case 'owner': $encoded[] = 'o.name'; break;
                 default:
@@ -269,10 +371,65 @@ class DomainListColumns extends ListColumns
             case 'live_dns':
                 return LiveDns::listCell($row);
 
+            case 'health':
+                return DomainHealth::listCell($row);
+
+            case 'for_sale':
+                return (int) ($row->for_sale ?? 0) === 1 ? htmlspecialchars(_('Yes'), ENT_QUOTES, 'UTF-8') : '';
+
+            case 'asking_price':
+            case 'min_offer':
+                return $this->priceCell($row, $column['key']);
+
+            // Each of the domain's listings (DomainInvesting::attachListings()), in marketplace name order, linked to the
+            // listing when it has a URL (http or https, checked when it was saved), separated by commas
+            case 'listed_on':
+                $links = array();
+                foreach ((array) ($row->listing_names ?? array()) as $listing) {
+                    $links[] = DomainInvesting::listingLink($listing['name'], $listing['url']);
+                }
+                return implode(', ', $links);
+
+            // The offers log's columns (DomainOffers::listSelect()): the number of offers and inquiries (blank for none),
+            // the highest offer in the user's currency (or "No rate"), and the latest one's date
+            case 'offers':
+                return (int) ($row->offer_count ?? 0) > 0 ? number_format((int) $row->offer_count) : '';
+
+            case 'highest_offer':
+                return htmlspecialchars(DomainOffers::highestText($row->offer_rows ?? 0, $row->offer_highest ?? null, $s,
+                    $this->currency), ENT_QUOTES, 'UTF-8');
+
+            case 'latest_offer':
+                return htmlspecialchars((string) ($row->offer_latest ?? ''), ENT_QUOTES, 'UTF-8');
+
+            // The current decision as a badge (blank for Undecided), and a Sold or Expired domain's stored one, closed
+            case 'renewal_decision':
+                return RenewalDecision::badge((string) ($row->renewal_state ?? ''));
+
             default:
                 return $this->customFieldCell($column['field'], $row);
 
         }
+    }
+
+    /*
+     * A price cell (Asking Price or Minimum Offer): the price converted into the user's currency with their stored rate,
+     * as the Fee column is, blank for no price, or "No rate" when its currency has no rate. A domain that isn't for sale
+     * keeps its prices, shown muted.
+     */
+    protected function priceCell($row, $key)
+    {
+        $s = $this->settings;
+        $price = (string) ($row->$key ?? '0.00');
+        if (DomainInvesting::isZero($price)) return '';
+        if ($row->sale_conversion === null) {
+            $html = htmlspecialchars(_('No rate'), ENT_QUOTES, 'UTF-8');
+        } else {
+            $html = htmlentities($this->currency->format((float) $price * (float) $row->sale_conversion,
+                $s['s_default_currency_symbol'], $s['s_default_currency_symbol_order'], $s['s_default_currency_symbol_space']),
+                ENT_QUOTES, 'UTF-8');
+        }
+        return (int) ($row->for_sale ?? 0) === 1 ? $html : '<span class="text-body-secondary">' . $html . '</span>';
     }
 
     /*

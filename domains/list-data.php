@@ -62,7 +62,7 @@ if ($system->authCheckResult() !== 'valid') {
 
 // The request's shape: every value is a single value, and order is a short list of column and direction pairs
 $single_keys = array('draw', 'start', 'length', 'layout', 'pcid', 'oid', 'dnsid', 'ipid', 'hsid', 'rid', 'raid', 'tld',
-    'segid', 'is_active', 'search_for', 'daterange', 'lock', 'livedns');
+    'segid', 'is_active', 'search_for', 'daterange', 'mpid', 'lock', 'livedns');
 $single_keys = array_merge($single_keys, array_keys(DomainMOD\DomainFilters::FILTERS));
 // Every custom field filter key (current field or not), cff, and cfk are single values too
 $single_keys = array_merge($single_keys, DomainMOD\CustomFieldFilter::incomingKeys($_GET));
@@ -112,7 +112,32 @@ try {
     $dfd_fields = DomainMOD\CustomField::readFilterFields($pdo, 'domain_fields');
     $conflict_reply = $conflict($dfd_fields);
     if ($conflict_reply !== null) $respond(409, $conflict_reply);
-    $columns = new DomainMOD\DomainListColumns($settings, $dfd_fields);
+    // The third check: a Health or Redirect filter drawn under another health signature (a check turned off, health or
+    // redirects no longer available, or the user's date or time zone moved on) asks for a reload, rather than a table
+    // that silently drops the filter while its chip still shows (see DomainMOD\DomainHealth::signature())
+    if ((is_string($_GET['health'] ?? null) && $_GET['health'] !== '' || is_string($_GET['redirect'] ?? null) && $_GET['redirect'] !== '')
+        && !hash_equals(DomainMOD\DomainHealth::signature(), is_string($_GET['hsig'] ?? null) ? $_GET['hsig'] : '')) {
+        $respond(409, array('error' => DomainMOD\DomainHealth::changedMessage(), 'reload' => true, 'reason' => 'health'));
+    }
+    // The fourth check: a For Sale or Listed On filter drawn while domain investing was there, and gone since (a restore
+    // of an older backup), asks for a reload too, rather than a table that silently drops the filter while its chip still
+    // shows. It uses the health reply's handling in js/server-list.js (this endpoint's own message, and a Reload that keeps
+    // the list's state), and the reloaded page leaves both filters out (see DomainMOD\DomainFilters::normalize())
+    if ((is_string($_GET['forsale'] ?? null) && $_GET['forsale'] !== '' || (int) (is_scalar($_GET['mpid'] ?? null) ? $_GET['mpid'] : 0) !== 0)
+        && !DomainMOD\DomainInvesting::isAvailable($pdo)) {
+        $respond(409, array('error' => DomainMOD\DomainInvesting::filtersGoneMessage(), 'reload' => true, 'reason' => 'health'));
+    }
+    // The same for an Offers filter once the offers log (DomainMOD\DomainOffers) is gone, which needs both domain
+    // investing parts, so a database with the for-sale part but not the offers log still filters by For Sale
+    if (is_string($_GET['offers'] ?? null) && $_GET['offers'] !== '' && !DomainMOD\DomainOffers::isAvailable($pdo)) {
+        $respond(409, array('error' => DomainMOD\DomainOffers::filtersGoneMessage(), 'reload' => true, 'reason' => 'health'));
+    }
+    // The same for a Renewal Decision filter once Renew or Drop's columns (DomainMOD\RenewalDecision) are gone, rather than
+    // listing every domain under its chip
+    if (is_string($_GET['decision'] ?? null) && $_GET['decision'] !== '' && !DomainMOD\RenewalDecision::isAvailable($pdo)) {
+        $respond(409, array('error' => _("The Renewal Decision filter isn't available until the database is upgraded. Reload the page to see the list without it."), 'reload' => true, 'reason' => 'health'));
+    }
+    $columns = (new DomainMOD\DomainListColumns($settings, $dfd_fields))->useSortUser($user_id);
 
     $sort_map = $columns->sortMap();
     if (count($order) > count($sort_map)) $respond(400, array('error' => $generic_error));
@@ -130,6 +155,8 @@ try {
     $cf_filter = $cf->conditions($cf_state);
 
     $domain_list = new DomainMOD\DomainList($pdo, $user_id, $dfd_fields);
+    $domain_list->withHealth(($settings['s_display_domain_health'] ?? '') == '1');
+    $domain_list->withOffers($columns->hasOfferColumns());
     $filter_sql = DomainMOD\DomainList::filterSql($domain_list->filterParts($state, $search_for, $start_date, $end_date))
         . $cf_filter['sql'];
     $search_sql = $domain_list->searchSql($search_tokens, $columns->searchExpressions());

@@ -50,6 +50,13 @@ $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? '');
 $pdo = $deeb->cnxx;
 
 $action = isset($_REQUEST['action']) ? $sanitize->text($_REQUEST['action']) : '';
+
+// Add Subdomains has its own page (see DomainMOD\SubdomainBulk)
+if ($action === DomainMOD\SubdomainBulk::ACTION) {
+    header('Location: ../subdomains/');
+    exit;
+}
+
 $raw_domain_list = isset($_POST['raw_domain_list']) ? $sanitize->text($_POST['raw_domain_list']) : '';
 $new_expiry_date = is_string($_POST['datepick'] ?? null) ? $_POST['datepick'] : '';
 $new_function = isset($_POST['new_function']) ? $sanitize->text($_POST['new_function']) : '';
@@ -72,6 +79,31 @@ $new_autorenew = (int) ($_POST['new_autorenew'] ?? 0);
 $new_privacy = (int) ($_POST['new_privacy'] ?? 0);
 $new_active = (int) ($_POST['new_active'] ?? 0);
 $new_notes = isset($_POST['new_notes']) ? $sanitize->text($_POST['new_notes']) : '';
+// Mark as For Sale and Remove from Sale (DomainMOD\DomainInvesting), once the 5.01.0 database update has added the
+// for-sale columns. Mark as For Sale's prices are replaced only with "Set prices" ticked, and its listings are added to
+// each domain's own, never removing any.
+$bulk_investing = DomainMOD\DomainInvesting::isAvailable($pdo);
+$new_set_prices = (int) ($_POST['new_set_prices'] ?? 0) === 1 ? 1 : 0;
+// Mark as Sold's optional Sale Date, and whether the Profit and Loss ledger is there (see DomainMOD\DomainLedger)
+$bulk_ledger = DomainMOD\DomainLedger::isAvailable($pdo);
+// Set Renewal Decision's choice (Renew, Drop, or Undecided, see DomainMOD\RenewalDecision), once the database update adds
+// Renew or Drop's columns: a stored value, or -1 for anything else (refused before anything is locked)
+$bulk_decision = DomainMOD\RenewalDecision::isAvailable($pdo);
+$new_renewal_decision = is_string($_POST['new_renewal_decision'] ?? null) && in_array($_POST['new_renewal_decision'], array('0', '1', '2'), true)
+    ? (int) $_POST['new_renewal_decision'] : -1;
+$new_bulk_sale_date = $bulk_ledger && is_string($_POST['new_bulk_sale_date'] ?? null) ? trim($_POST['new_bulk_sale_date']) : '';
+$new_asking_price = is_scalar($_POST['new_asking_price'] ?? null) ? trim((string) $_POST['new_asking_price']) : '';
+$new_min_offer = is_scalar($_POST['new_min_offer'] ?? null) ? trim((string) $_POST['new_min_offer']) : '';
+$new_sale_currency_id = (int) ($_POST['new_sale_currency_id'] ?? 0);
+$new_listed = DomainMOD\DomainInvesting::postedListings($_POST['new_listed'] ?? null, array());
+// A Mark as For Sale post from a form drawn before a restore is refused, and its marketplace and currency ids, which may
+// name others now, are dropped here, before any other check can draw the form again with them and a fresh restore token
+$bulk_for_sale_stale = $_SERVER['REQUEST_METHOD'] == 'POST' && $action == 'MFS'
+    && !DomainMOD\DomainInvesting::generationHolds($_POST['new_for_sale_generation'] ?? '');
+if ($bulk_for_sale_stale) {
+    $new_listed = array();
+    $new_sale_currency_id = 0;
+}
 
 /*
  * For the Change History: locks the domains on the list in id order and reads their recorded columns before an action's
@@ -162,7 +194,7 @@ $bulk_pasted_order = function (array $ids, array $domain_names) use (&$bulk_know
     return $ids;
 };
 
-$bulk_history_capture = function (DomainMOD\ChangeHistoryOperation $op, array $domain_names) use ($new_notes, $action, $bulk_lock_ids, $bulk_pasted_order) {
+$bulk_history_capture = function (DomainMOD\ChangeHistoryOperation $op, array $domain_names) use ($new_notes, $action, $bulk_lock_ids, $bulk_pasted_order, $bulk_investing, $new_set_prices, $pdo) {
     // The listed domains, locked by $bulk_lock_ids, then captured in the order they were pasted
     $ids = $bulk_pasted_order($bulk_lock_ids($domain_names), $domain_names);
     // The fields each action writes (every status action writes only the status)
@@ -172,7 +204,19 @@ $bulk_history_capture = function (DomainMOD\ChangeHistoryOperation $op, array $d
         'CRA' => array('account_id', 'owner_id', 'registrar_id', 'total_cost'), 'AURNE' => array('autorenew'),
         'AURND' => array('autorenew'), 'PRVE' => array('privacy', 'total_cost'), 'PRVD' => array('privacy', 'total_cost'),
         'CED' => array('expiry_date'), 'AN' => array('notes'));
+    // The for-sale actions, and Mark as Expired and Mark as Sold, which take a domain off sale (from 5.01.0)
+    if ($bulk_investing) {
+        $action_fields['MFS'] = $new_set_prices ? array('for_sale', 'for_sale_date', 'asking_price', 'min_offer', 'sale_currency_id')
+            : array('for_sale', 'for_sale_date');
+        $action_fields['RFS'] = array('for_sale');
+        $action_fields['E'] = array('active', 'for_sale');
+        $action_fields['S'] = array('active', 'for_sale');
+    }
+    // Set Renewal Decision writes the three decision columns (see DomainMOD\RenewalDecision)
+    $action_fields['SRD'] = array('renewal_decision', 'renewal_decision_expiry', 'renewal_decision_date');
     $fields = $action_fields[$action] ?? array('active');
+    // Every status action, and Fully Renew, also sets the closing date (Profit and Loss, from 5.01.0)
+    if (in_array('active', $fields, true) && DomainMOD\DomainLedger::statusColumnsAvailable($pdo)) $fields[] = 'status_date';
     if ($new_notes !== '') $fields[] = 'notes';
     return $op->capture('domain', $ids, array_values(array_unique($fields)), false);
 };
@@ -180,7 +224,8 @@ $bulk_history_capture = function (DomainMOD\ChangeHistoryOperation $op, array $d
 /*
  * What Delete Domains' confirm page shows (see DomainMOD\BulkDeleteConfirm): the listed domains' ids, read again before
  * any transaction, each with its name as it was pasted, in the order the names were pasted, how many subdomains and
- * linked SSL certificates go with them, and the fingerprint the confirm post carries back
+ * linked SSL certificates go with them, whether their entries in the offers log go too (whenever its table is there, as
+ * DomainMOD\DomainInvesting::deleteForDomains() deletes them then), and the fingerprint the confirm post carries back
  */
 $bulk_confirm = null;
 $bulk_delete_summary = function (array $domain_names) use ($pdo, $bulk_lookup_ids, $bulk_pasted_order, &$bulk_known_ids) {
@@ -195,13 +240,54 @@ $bulk_delete_summary = function (array $domain_names) use ($pdo, $bulk_lookup_id
     }
     $ids = $bulk_pasted_order(array_keys($names), $domain_names);
     $counts = DomainMOD\BulkDeleteConfirm::domainCounts($pdo, $ids);
+    $offers_log = DomainMOD\DomainInvesting::tableExists($pdo, 'domain_offers', 'domain_id');
     $listed = array();
     foreach ($ids as $id) $listed[] = $names[$id];
     return array('names' => $listed, 'subdomains' => $counts['subdomains'], 'ssl_certs' => $counts['ssl_certs'],
-        'fingerprint' => DomainMOD\BulkDeleteConfirm::fingerprint($ids, $counts['subdomains'], $counts['ssl_certs']));
+        'offers_log' => $offers_log,
+        'fingerprint' => DomainMOD\BulkDeleteConfirm::fingerprint($ids, $counts['subdomains'], $counts['ssl_certs'], $offers_log));
 };
 
+/*
+ * Renew or Drop's current decisions (see DomainMOD\RenewalDecision) of the locked domains, by id, read inside the action's
+ * transaction, so Renew and Fully Renew can count the domains a renewal turned from Drop into Date Moved Since Drop. Empty
+ * before the database update adds the decision columns.
+ */
+$bulk_decision_states = function (array $ids) use ($pdo) {
+    $states = array();
+    if (!DomainMOD\RenewalDecision::isAvailable($pdo)) return $states;
+    foreach (array_chunk(array_values(array_map('intval', $ids)), 1000) as $chunk) {
+        foreach ($pdo->query("
+            SELECT id, " . DomainMOD\RenewalDecision::currentSql('d') . " AS state
+            FROM domains AS d
+            WHERE id IN (" . implode(',', $chunk) . ")")->fetchAll(PDO::FETCH_KEY_PAIR) as $id => $state) {
+            $states[(int) $id] = (string) $state;
+        }
+    }
+    return $states;
+};
+// The renewed domains whose decision now shows Date Moved Since Drop, when it didn't before, as a line for the result
+$bulk_moved_line = function (array $before, array $after) {
+    $moved = 0;
+    foreach ($after as $id => $state) {
+        if ($state === DomainMOD\RenewalDecision::STATE_MOVED && ($before[$id] ?? '') !== DomainMOD\RenewalDecision::STATE_MOVED) $moved++;
+    }
+    if ($moved === 0) return '';
+    return htmlspecialchars(sprintf(ngettext('%s domain was marked to drop. Its renewal decision now shows Date Moved Since Drop.',
+        '%s domains were marked to drop. Their renewal decisions now show Date Moved Since Drop.', $moved), number_format($moved)), ENT_QUOTES, 'UTF-8') . '<BR>';
+};
+
+
 $new_renewal_years = (int) ($_POST['new_renewal_years'] ?? 0);
+/*
+ * Renew and Fully Renew's "Record These Renewals in Profit and Loss" tick box (see DomainMOD\DomainLedger::bulkRenewal()),
+ * only while the ledger is there. With it ticked, the form's one-use token is redeemed before anything is written, the
+ * term must be one of the dropdown's own values, and the rates the rows need are fetched before the transaction.
+ */
+$bulk_record_renewals = $bulk_ledger && $_SERVER['REQUEST_METHOD'] === 'POST' && (int) ($_POST['new_record_renewals'] ?? 0) === 1;
+$bulk_renewal_skipped = array();
+$bulk_renewal_rates = array();
+$bulk_renewal_booked = array(0, '');
 $is_submitted = (int) ($_POST['is_submitted'] ?? 0);
 
 // Cancel on Delete Domains' confirm page shows the form again, with the list as it was (see
@@ -341,7 +427,42 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                     }
                 }
 
-                if ($action == "RENEW") {
+                // With "Record These Renewals" ticked, a term that isn't one of the dropdown's values, or a form already
+                // used, is refused as a whole before anything is renewed
+                if (($action == "RENEW" || $action == "FR") && $bulk_record_renewals) {
+                    list($bulk_token_data, $bulk_token_error) = DomainMOD\BulkPreviewTokens::readToken($_SESSION, DomainMOD\DomainLedger::BULK_TOKENS,
+                        $_POST['new_renewals_token'] ?? null, $_SESSION['s_user_id'], time());
+                    if (DomainMOD\DomainLedger::bulkTerm($_POST['new_renewal_years'] ?? null) === 0) {
+                        $form->addFieldError('new_renewal_years', DomainMOD\DomainLedger::bulkTermMessage());
+                        $submission_failed = 1;
+                    } elseif ($bulk_token_error !== '') {
+                        $_SESSION['s_message_danger'] .= DomainMOD\DomainLedger::bulkUsedMessage() . '<BR>';
+                        $submission_failed = 1;
+                    } elseif (!DomainMOD\DomainInvesting::generationHolds((string) ($bulk_token_data['generation'] ?? ''))) {
+                        // A form drawn before a restore books nothing into the restored database
+                        DomainMOD\BulkPreviewTokens::dropToken($_SESSION, DomainMOD\DomainLedger::BULK_TOKENS, $_POST['new_renewals_token']);
+                        $_SESSION['s_message_danger'] .= DomainMOD\RestoreGeneration::changedMessage() . '<BR>';
+                        $submission_failed = 1;
+                    } else {
+                        // Used now: the session is saved when the request ends, with the token gone
+                        DomainMOD\BulkPreviewTokens::dropToken($_SESSION, DomainMOD\DomainLedger::BULK_TOKENS, $_POST['new_renewals_token']);
+                        $bulk_renewal_booked = DomainMOD\DomainLedger::defaultCurrency($pdo, $_SESSION['s_user_id']);
+                        $bulk_renewal_rates = DomainMOD\DomainLedger::bulkRates($pdo, $domain_array, $bulk_renewal_booked[1]);
+                    }
+                }
+
+                // Ticked on a form drawn while Profit and Loss was there, which has gone since (its table needs repair):
+                // refused as a whole too, rather than renewing without recording the renewals
+                if (($action == "RENEW" || $action == "FR") && !$bulk_ledger && (int) ($_POST['new_record_renewals'] ?? 0) === 1) {
+                    $_SESSION['s_message_danger'] .= DomainMOD\DomainLedger::unavailableMessage($pdo) . '<BR>';
+                    $submission_failed = 1;
+                }
+
+                if (($action == "RENEW" || $action == "FR") && ($submission_failed ?? 0) == 1) {
+
+                    // Refused above, so nothing is renewed
+
+                } elseif ($action == "RENEW") {
 
                     try {
 
@@ -351,14 +472,46 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                         // The action is recorded in the Change History, in the same transaction (see DomainMOD\ChangeHistory)
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_RENEW', $new_notes);
+                        // Recording renewals reads the fees under the domain locks, so no fee change runs meanwhile
+                        if ($bulk_record_renewals) $history_op->holdNamedLock('domainmod_fee_changes_' . substr(md5(DB_NAME), 0, 12));
                         $history_before = $bulk_history_capture($history_op, $domain_array);
+                        $bulk_states_before = $bulk_decision_states($bulk_lock_ids($domain_array));
 
-                        foreach ($domain_array as $each_domain) {
+                        if (!$bulk_record_renewals) {
 
-                            $domain->renew($each_domain, $new_renewal_years, $new_notes);
+                            foreach ($domain_array as $each_domain) {
+
+                                $domain->renew($each_domain, $new_renewal_years, $new_notes);
+
+                            }
+
+                        } else {
+
+                            // Each locked record by its id, read under its lock, with its Renewal row in the same transaction
+                            $bulk_renew_ids = $bulk_lock_ids($domain_array);
+                            foreach (array_chunk($bulk_renew_ids, 1000) as $bulk_chunk) {
+                                foreach ($pdo->query("
+                                    SELECT id, domain, expiry_date, active, fee_id, privacy
+                                    FROM domains
+                                    WHERE id IN (" . implode(',', array_map('intval', $bulk_chunk)) . ")
+                                    ORDER BY id")->fetchAll(PDO::FETCH_ASSOC) as $bulk_row) {
+                                    $bulk_new_expiry = $domain->getNewExpiry($bulk_row['expiry_date'], $new_renewal_years);
+                                    if (DomainMOD\DomainLedger::isRealDate((string) $bulk_row['expiry_date'])
+                                        && !DomainMOD\DomainLedger::expiryFits($bulk_new_expiry)) {
+                                        $bulk_renewal_skipped[] = array($bulk_row['domain'], DomainMOD\DomainLedger::expiryTooLateMessage());
+                                        continue;
+                                    }
+                                    $domain->writeNewExpiryById((int) $bulk_row['id'], $bulk_new_expiry, $new_notes);
+                                    $bulk_reason = DomainMOD\DomainLedger::bulkRenewal($pdo, $history_op, $bulk_row, $bulk_new_expiry,
+                                        $new_renewal_years, $bulk_renewal_rates, $bulk_renewal_booked, $_SESSION['s_user_id'],
+                                        $time->userToday(), $timestamp);
+                                    if ($bulk_reason !== '') $bulk_renewal_skipped[] = array($bulk_row['domain'], $bulk_reason);
+                                }
+                            }
 
                         }
 
+                        $bulk_states_after = $bulk_decision_states(array_keys($bulk_states_before));
                         $maint->updateSegments();
 
                         $history_op->compare($history_before);
@@ -367,6 +520,14 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         if ($pdo->InTransaction()) $pdo->commit();
 
                         $_SESSION['s_message_success'] .= _('Domains Renewed') . '<BR>';
+                        $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . $bulk_moved_line($bulk_states_before, $bulk_states_after);
+                        if ($bulk_record_renewals) {
+                            $_SESSION['s_message_success'] .= htmlspecialchars($bulk_renewal_skipped ? _('Renewals recorded in Profit and Loss, apart from those listed below.') : _('Renewals recorded in Profit and Loss.'), ENT_QUOTES, 'UTF-8') . '<BR>';
+                            foreach ($bulk_renewal_skipped as $bulk_skip) {
+                                $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . '<bdi>' . htmlspecialchars($bulk_skip[0], ENT_QUOTES, 'UTF-8')
+                                    . '</bdi>: ' . htmlspecialchars($bulk_skip[1], ENT_QUOTES, 'UTF-8') . '<BR>';
+                            }
+                        }
 
                     } catch (Exception $e) {
 
@@ -542,24 +703,24 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                                         INSERT INTO domains
                                         (owner_id, registrar_id, account_id, domain, tld, expiry_date, cat_id, fee_id,
                                          total_cost, dns_id, ip_id, `function`, notes, autorenew, privacy,
-                                         creation_type_id, created_by, active, fee_fixed, insert_time)
+                                         creation_type_id, created_by, active, fee_fixed, " . DomainMOD\DomainLedger::insertColumns($pdo) . "insert_time)
                                         VALUES
                                         (:temp_owner_id, :temp_registrar_id, :new_raid, :new_domain, :new_tld, :new_expiry_date,
                                          :new_pcid, :temp_fee_id, :new_total_cost, :new_dnsid, :new_ipid, :new_function,
                                          :new_notes, :new_autorenew, :new_privacy, :creation_type_id, :user_id, :new_active,
-                                         :temp_fee_fixed, :timestamp)");
+                                         :temp_fee_fixed, " . DomainMOD\DomainLedger::insertValues($pdo) . ":timestamp)");
                                 } else {
                                     // Legacy: domains.hosting_id before 4.27.0
                                     $stmt = $pdo->prepare("
                                         INSERT INTO domains
                                         (owner_id, registrar_id, account_id, domain, tld, expiry_date, cat_id, fee_id,
                                          total_cost, dns_id, ip_id, hosting_id, `function`, notes, autorenew, privacy,
-                                         creation_type_id, created_by, active, fee_fixed, insert_time)
+                                         creation_type_id, created_by, active, fee_fixed, " . DomainMOD\DomainLedger::insertColumns($pdo) . "insert_time)
                                         VALUES
                                         (:temp_owner_id, :temp_registrar_id, :new_raid, :new_domain, :new_tld, :new_expiry_date,
                                          :new_pcid, :temp_fee_id, :new_total_cost, :new_dnsid, :new_ipid, 0, :new_function,
                                          :new_notes, :new_autorenew, :new_privacy, :creation_type_id, :user_id, :new_active,
-                                         :temp_fee_fixed, :timestamp)");
+                                         :temp_fee_fixed, " . DomainMOD\DomainLedger::insertValues($pdo) . ":timestamp)");
                                 }
                                 $stmt->bindValue('temp_owner_id', $temp_owner_id, PDO::PARAM_INT);
                                 $stmt->bindValue('temp_registrar_id', $temp_registrar_id, PDO::PARAM_INT);
@@ -582,6 +743,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                                 $stmt->bindValue('new_active', $new_active, PDO::PARAM_INT);
                                 $stmt->bindValue('temp_fee_fixed', $temp_fee_fixed, PDO::PARAM_INT);
                                 $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                                DomainMOD\DomainLedger::bindInsert($stmt, $time->userToday(), $pdo);
                                 $stmt->execute();
 
                                 $temp_fee_id = 0;
@@ -687,33 +849,45 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                         // The action is recorded in the Change History, in the same transaction (see DomainMOD\ChangeHistory)
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_FR', $new_notes);
+                        // Recording renewals reads the fees under the domain locks, so no fee change runs meanwhile
+                        if ($bulk_record_renewals) $history_op->holdNamedLock('domainmod_fee_changes_' . substr(md5(DB_NAME), 0, 12));
                         $history_before = $bulk_history_capture($history_op, $domain_array);
+                        $bulk_states_before = $bulk_decision_states($bulk_lock_ids($domain_array));
 
                         // Each record is renewed once, by its id, from its own expiry date: two records can share one
                         // name, and an update by name would write one record's new date onto both
                         $in_list = str_repeat('?, ', count($domain_array) - 1) . '?';
-                        $sql = "SELECT id, domain, expiry_date
+                        $sql = "SELECT id, domain, expiry_date, active, fee_id, privacy
                                 FROM domains
-                                WHERE domain IN (" . $in_list . ")";
+                                WHERE domain IN (" . $in_list . ")
+                                ORDER BY id";
                         $stmt = $pdo->prepare($sql);
                         $stmt->execute($domain_array);
                         $result = $stmt->fetchAll();
 
                         foreach ($result as $row) {
 
-                            $expiry_pieces = explode("-", $row->expiry_date);
-                            $old_expiry = $expiry_pieces[0] . "-" . $expiry_pieces[1] . "-" . $expiry_pieces[2];
-                            $new_expiry = $expiry_pieces[0] + $new_renewal_years . "-" . $expiry_pieces[1] . "-" . $expiry_pieces[2];
+                            // February 29 renewed into a year that isn't a leap year becomes February 28 (Domain::getNewExpiry())
+                            $new_expiry = $domain->getNewExpiry($row->expiry_date, $new_renewal_years);
+                            if ($bulk_record_renewals && DomainMOD\DomainLedger::isRealDate((string) $row->expiry_date)
+                                && !DomainMOD\DomainLedger::expiryFits($new_expiry)) {
+                                $bulk_renewal_skipped[] = array($row->domain, DomainMOD\DomainLedger::expiryTooLateMessage());
+                                continue;
+                            }
 
                             $renewal_years_string = sprintf(ngettext('%s Year', '%s Years', $new_renewal_years), $new_renewal_years);
 
                             $new_notes_renewal = $timestamp_basic . ' - ' . sprintf(_('Domain Renewed For %s'), $renewal_years_string);
+
+                            // A renewal sets the domain Active, which drops its redirect check when it was Expired or Sold
+                            DomainMOD\RedirectCheck::bumpForStatus($pdo, array((int) $row->id), '1', 'id');
 
                             if ($new_notes != "") {
 
                                 $stmt = $pdo->prepare("
                                     UPDATE domains
                                     SET expiry_date = :new_expiry,
+                                        " . DomainMOD\DomainLedger::statusSql($pdo) . "
                                         notes = CONCAT(:new_notes, '\r\n\r\n', :new_notes_renewal, '\r\n\r\n', notes),
                                         active = '1',
                                         update_time = :update_time
@@ -723,6 +897,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                                 $stmt->bindValue('new_notes_renewal', $new_notes_renewal, PDO::PARAM_LOB);
                                 $stmt->bindValue('update_time', $timestamp, PDO::PARAM_STR);
                                 $stmt->bindValue('domain_id', (int) $row->id, PDO::PARAM_INT);
+                                DomainMOD\DomainLedger::bindStatus($stmt, 1, $time->userToday(), $pdo);
                                 $stmt->execute();
 
                             } else {
@@ -730,6 +905,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                                 $stmt = $pdo->prepare("
                                     UPDATE domains
                                     SET expiry_date = :new_expiry,
+                                        " . DomainMOD\DomainLedger::statusSql($pdo) . "
                                         notes = CONCAT(:new_notes_renewal, '\r\n\r\n', notes),
                                         active = '1',
                                         update_time = :update_time
@@ -738,12 +914,23 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                                 $stmt->bindValue('new_notes_renewal', $new_notes_renewal, PDO::PARAM_LOB);
                                 $stmt->bindValue('update_time', $timestamp, PDO::PARAM_STR);
                                 $stmt->bindValue('domain_id', (int) $row->id, PDO::PARAM_INT);
+                                DomainMOD\DomainLedger::bindStatus($stmt, 1, $time->userToday(), $pdo);
                                 $stmt->execute();
 
                             }
 
+                            // Its Renewal row, from the domain as it was before the update (a Sold one made Active isn't recorded)
+                            if ($bulk_record_renewals) {
+                                $bulk_reason = DomainMOD\DomainLedger::bulkRenewal($pdo, $history_op, array('id' => (int) $row->id,
+                                    'active' => $row->active, 'expiry_date' => $row->expiry_date, 'fee_id' => $row->fee_id,
+                                    'privacy' => $row->privacy), $new_expiry, $new_renewal_years, $bulk_renewal_rates,
+                                    $bulk_renewal_booked, $_SESSION['s_user_id'], $time->userToday(), $timestamp);
+                                if ($bulk_reason !== '') $bulk_renewal_skipped[] = array($row->domain, $bulk_reason);
+                            }
+
                         }
 
+                        $bulk_states_after = $bulk_decision_states(array_keys($bulk_states_before));
                         $maint->updateSegments();
 
                         $history_op->compare($history_before);
@@ -752,6 +939,14 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         if ($pdo->InTransaction()) $pdo->commit();
 
                         $_SESSION['s_message_success'] .= _('Domains Fully Renewed') . '<BR>';
+                        $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . $bulk_moved_line($bulk_states_before, $bulk_states_after);
+                        if ($bulk_record_renewals) {
+                            $_SESSION['s_message_success'] .= htmlspecialchars($bulk_renewal_skipped ? _('Renewals recorded in Profit and Loss, apart from those listed below.') : _('Renewals recorded in Profit and Loss.'), ENT_QUOTES, 'UTF-8') . '<BR>';
+                            foreach ($bulk_renewal_skipped as $bulk_skip) {
+                                $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . '<bdi>' . htmlspecialchars($bulk_skip[0], ENT_QUOTES, 'UTF-8')
+                                    . '</bdi>: ' . htmlspecialchars($bulk_skip[1], ENT_QUOTES, 'UTF-8') . '<BR>';
+                            }
+                        }
 
                     } catch (Exception $e) {
 
@@ -1380,6 +1575,13 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                     }
 
+                } elseif ($action == "DD" && ($bulk_delete_refusal = DomainMOD\DomainInvesting::deleteRefusal($pdo)) !== '') {
+
+                    // A domain investing table that needs repair (see DomainMOD\DomainInvesting::deleteRefusal()), so
+                    // nothing is confirmed or deleted
+                    $_SESSION['s_message_danger'] .= $bulk_delete_refusal . '<BR>';
+                    $submission_failed = 1;
+
                 } elseif ($action == "DD" && DomainMOD\BulkDeleteConfirm::posted($_POST[DomainMOD\BulkDeleteConfirm::FIELD] ?? null) === '') {
 
                     // Nothing is deleted until the list is confirmed: this post shows what it matched, to check
@@ -1424,7 +1626,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         // anything else deletes nothing (the rollback undoes the steps above), and the confirm page is
                         // shown again
                         $bulk_list_changed = !DomainMOD\BulkDeleteConfirm::matches($bulk_posted_fingerprint,
-                            DomainMOD\BulkDeleteConfirm::fingerprint($domain_id_list, $deleted_subdomains ?? 0, $unlinked_ssl_certs));
+                            DomainMOD\BulkDeleteConfirm::fingerprint($domain_id_list, $deleted_subdomains ?? 0, $unlinked_ssl_certs,
+                                DomainMOD\DomainInvesting::tableExists($pdo, 'domain_offers', 'domain_id')));
 
                         if ($domain_id_list && !$bulk_list_changed) {
 
@@ -1445,8 +1648,11 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                             (new DomainMOD\DomainRefresh())->deleteStatus($domain_id_list);
                             DomainMOD\SslFind::deleteStatus($pdo, $domain_id_list);
                             DomainMOD\LiveDns::deleteRows($pdo, $domain_id_list);
+                            DomainMOD\RedirectCheck::deleteRows($pdo, $domain_id_list);
                             // and their hosting links (their delete rows' snapshots list them)
                             if ($links_available) (new DomainMOD\DomainHostingLinks($pdo))->deleteForDomains($domain_id_list);
+                            // and their listings and offers (see DomainMOD\DomainInvesting::deleteForDomains())
+                            DomainMOD\DomainInvesting::deleteForDomains($pdo, $domain_id_list);
 
 
                         }
@@ -1476,6 +1682,14 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                             }
 
                         }
+
+                    } catch (DomainMOD\DomainDeleteRefused $e) {
+
+                        // A domain investing table that came to need repair since the check above (see
+                        // DomainMOD\DomainInvesting::deleteRefusal()): nothing is deleted
+                        if ($pdo->InTransaction()) $pdo->rollback();
+                        $_SESSION['s_message_danger'] .= $e->getMessage() . '<BR>';
+                        $submission_failed = 1;
 
                     } catch (Exception $e) {
 
@@ -1519,41 +1733,10 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_E', $new_notes);
                         $history_before = $bulk_history_capture($history_op, $domain_array);
 
-                        if ($new_notes != "") {
-
-                            $stmt = $pdo->prepare("
-                                UPDATE domains
-                                SET active = '0',
-                                    notes = CONCAT(:new_notes, '\r\n\r\n', notes),
-                                    update_time = :timestamp
-                                WHERE domain = :each_domain");
-                            $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
-                            $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
-                            $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
-
-                            foreach ($domain_array as $bind_each_domain) {
-
-                                $stmt->execute();
-
-                            }
-
-                        } else {
-
-                            $stmt = $pdo->prepare("
-                                UPDATE domains
-                                SET active = '0',
-                                    update_time = :timestamp
-                                WHERE domain = :each_domain");
-                            $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
-                            $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
-
-                            foreach ($domain_array as $bind_each_domain) {
-
-                                $stmt->execute();
-
-                            }
-
-                        }
+                        // The listed domains' ids, locked in id order (again, as the capture above locked them), so the rows
+                        // written are the rows captured, then the status write Renew or Drop's Mark as Expired shares (see
+                        // DomainMOD\Domain::writeExpired(), which also drops their redirect checks and appends the note)
+                        DomainMOD\Domain::writeExpired($pdo, $bulk_lock_ids($domain_array), $timestamp, $time->userToday(), $new_notes);
 
                         $maint->updateSegments();
 
@@ -1581,6 +1764,27 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                 } elseif ($action == "S") {
 
+                    /*
+                     * The optional Sale Date (Profit and Loss, see DomainMOD\DomainLedger), only while the ledger is there,
+                     * since its check reads the domains' Purchase rows. It's the closing date of the domains this action
+                     * newly marks Sold, each checked under its lock against its latest Purchase. Without it (or without the
+                     * ledger), the closing date is today, as for the other status actions.
+                     */
+                    $bulk_sale_date = $bulk_ledger && $new_bulk_sale_date !== '' ? $new_bulk_sale_date : '';
+                    // A Sale Date entered on a form drawn while Profit and Loss was there, which has gone since (its table
+                    // needs repair), is refused rather than closing the domains today instead
+                    if (!$bulk_ledger && is_string($_POST['new_bulk_sale_date'] ?? null) && trim($_POST['new_bulk_sale_date']) !== '') {
+                        $_SESSION['s_message_danger'] .= DomainMOD\DomainLedger::unavailableMessage($pdo) . '<BR>';
+                        $submission_failed = 1;
+                    } elseif ($bulk_sale_date !== '' && !DomainMOD\DomainLedger::dateInRange($bulk_sale_date, $time->userToday())) {
+                        /* TRANSLATORS: %1$s is the earliest date that can be saved, 1985-01-01, and %2$s is today's date. */
+                        $form->addFieldError('new_bulk_sale_date', sprintf(_('Enter a date from %1$s to %2$s, as YYYY-MM-DD.'),
+                            DomainMOD\DomainLedger::EARLIEST_DATE, $time->userToday()));
+                        $submission_failed = 1;
+                    }
+
+                    if (($submission_failed ?? 0) != 1) {
+
                     try {
 
                         // REPEATABLE READ, so the locking reads' next-key locks hold even on a server whose default is READ COMMITTED
@@ -1591,39 +1795,53 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_S', $new_notes);
                         $history_before = $bulk_history_capture($history_op, $domain_array);
 
-                        if ($new_notes != "") {
-
-                            $stmt = $pdo->prepare("
-                                UPDATE domains
-                                SET active = '10',
-                                    notes = CONCAT(:new_notes, '\r\n\r\n', notes),
-                                    update_time = :timestamp
-                                WHERE domain = :each_domain");
-                            $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
-                            $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
-                            $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
-
-                            foreach ($domain_array as $bind_each_domain) {
-
-                                $stmt->execute();
-
+                        /*
+                         * The listed records, by their locked ids (two records can share a name, and only the ones that
+                         * pass are changed): with a Sale Date, a domain already Sold keeps its closing date, and one whose
+                         * latest Purchase is after the date is left unchanged, each listed in the result
+                         */
+                        $bulk_sold_ids = $bulk_lock_ids($domain_array);
+                        $bulk_sold_skipped = array();
+                        if ($bulk_sale_date !== '' && $bulk_sold_ids) {
+                            $bulk_states = $pdo->query("
+                                SELECT id, domain, active
+                                FROM domains
+                                WHERE id IN (" . implode(',', array_map('intval', $bulk_sold_ids)) . ")
+                                ORDER BY id")->fetchAll(PDO::FETCH_ASSOC);
+                            $bulk_sold_ids = array();
+                            foreach ($bulk_states as $bulk_state) {
+                                if ((int) $bulk_state['active'] === DomainMOD\DomainLedger::STATUS_SOLD) {
+                                    $bulk_sold_skipped[] = array($bulk_state['domain'], _("Already sold, so its closing date wasn't changed."));
+                                    $bulk_sold_ids[] = (int) $bulk_state['id'];
+                                    continue;
+                                }
+                                $bulk_latest = DomainMOD\DomainLedger::latestPurchase(DomainMOD\DomainLedger::rowsForDomain($pdo, (int) $bulk_state['id'], 'update'));
+                                if ($bulk_latest !== null && strcmp($bulk_sale_date, (string) $bulk_latest['date']) < 0) {
+                                    $bulk_sold_skipped[] = array($bulk_state['domain'], _("The Sale Date is before this domain's latest purchase."));
+                                    continue;
+                                }
+                                $bulk_sold_ids[] = (int) $bulk_state['id'];
                             }
+                        }
 
-                        } else {
+                        // A status into or out of Expired or Sold drops the domains' redirect checks (see DomainMOD\RedirectCheck)
+                        if ($bulk_sold_ids) DomainMOD\RedirectCheck::bumpForStatus($pdo, $bulk_sold_ids, '10', 'id');
 
-                            $stmt = $pdo->prepare("
-                                UPDATE domains
-                                SET active = '10',
-                                    update_time = :timestamp
-                                WHERE domain = :each_domain");
-                            $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
-                            $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
+                        $stmt = $pdo->prepare("
+                            UPDATE domains
+                            SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '10',
+                                " . ($bulk_investing ? "for_sale = '0'," : "") . "
+                                " . ($new_notes != "" ? "notes = CONCAT(:new_notes, '\r\n\r\n', notes)," : "") . "
+                                update_time = :timestamp
+                            WHERE id = :each_id");
+                        if ($new_notes != "") $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
+                        $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                        DomainMOD\DomainLedger::bindStatus($stmt, 10, $bulk_sale_date !== '' ? $bulk_sale_date : $time->userToday(), $pdo);
+                        $stmt->bindParam('each_id', $bind_each_id, PDO::PARAM_INT);
 
-                            foreach ($domain_array as $bind_each_domain) {
+                        foreach ($bulk_sold_ids as $bind_each_id) {
 
-                                $stmt->execute();
-
-                            }
+                            $stmt->execute();
 
                         }
 
@@ -1635,12 +1853,336 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         if ($pdo->InTransaction()) $pdo->commit();
 
                         $_SESSION['s_message_success'] .= _('Domains marked as sold') . '<BR>';
+                        foreach ($bulk_sold_skipped as $bulk_skip) {
+                            $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . '<bdi>' . htmlspecialchars($bulk_skip[0], ENT_QUOTES, 'UTF-8')
+                                . '</bdi>: ' . htmlspecialchars($bulk_skip[1], ENT_QUOTES, 'UTF-8') . '<BR>';
+                        }
 
                     } catch (Exception $e) {
 
                         if ($pdo->InTransaction()) $pdo->rollback();
 
                         $log_message = 'Unable to mark domains as sold';
+                        $log_extra = array('Error' => $e);
+                        $log->critical($log_message, $log_extra);
+
+                        // No message for a conflict, whose own page explains it (see domainmod_restore_is_conflict())
+                        if (!domainmod_restore_is_conflict($e)) $_SESSION['s_message_danger'] .= $log_message . '<BR>';
+
+                        throw $e;
+
+                    }
+
+                    }
+
+                } elseif ($action == "SRD" && !$bulk_decision) {
+
+                    // A form drawn before Renew or Drop's database update was undone (a restore of an older backup)
+                    $_SESSION['s_message_danger'] .= DomainMOD\DomainInvesting::unavailableMessage() . '<BR>';
+                    $submission_failed = 1;
+
+                } elseif ($action == "SRD") {
+
+                    // The choice, checked before anything is locked, and refused as a whole when the form was drawn before a
+                    // restore, checked again once the Change History has taken the shared restore lock
+                    if ($new_renewal_decision === -1) {
+                        $form->addFieldError('new_renewal_decision', _('Choose the Renewal Decision'));
+                        $submission_failed = 1;
+                    } elseif (!DomainMOD\DomainInvesting::generationHolds($_POST['new_decision_generation'] ?? '')) {
+                        // The form shows again without a choice, so it's made again for the restored domains
+                        $_SESSION['s_message_danger'] .= DomainMOD\RestoreGeneration::changedMessage() . '<BR>';
+                        $new_renewal_decision = -1;
+                        $submission_failed = 1;
+                    }
+
+                    if (($submission_failed ?? 0) != 1) {
+
+                        try {
+
+                            // REPEATABLE READ, so the locking reads' next-key locks hold even on a server whose default is READ COMMITTED
+                            $pdo->exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+                            $pdo->beginTransaction();
+
+                            // The action is recorded in the Change History, in the same transaction (see DomainMOD\ChangeHistory)
+                            $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_SRD', $new_notes);
+                            if (!DomainMOD\DomainInvesting::generationHolds($_POST['new_decision_generation'] ?? '')) {
+                                throw new DomainMOD\RenewalDecisionRefused(DomainMOD\RestoreGeneration::changedMessage());
+                            }
+                            $history_before = $bulk_history_capture($history_op, $domain_array);
+                            // The listed domains' ids, locked in id order (again, as the capture above locked them), so the
+                            // rows written are the rows captured
+                            $bulk_ids = $bulk_lock_ids($domain_array);
+
+                            // Each domain gets the decision for its own expiry date, read under its lock. Sold and Expired
+                            // domains, and domains whose expiry date isn't set, are skipped and listed.
+                            $bulk_rows = array();
+                            foreach (array_chunk($bulk_ids, 1000) as $bulk_chunk) {
+                                $stmt = $pdo->prepare("
+                                    SELECT id, domain, active, expiry_date
+                                    FROM domains
+                                    WHERE id IN (" . implode(', ', array_fill(0, count($bulk_chunk), '?')) . ")
+                                    ORDER BY id
+                                    FOR UPDATE");
+                                $stmt->execute($bulk_chunk);
+                                foreach ($stmt->fetchAll() as $row) $bulk_rows[(int) $row->id] = $row;
+                            }
+                            $bulk_skipped = array();
+                            $bulk_marked = array();
+                            $stmt = $pdo->prepare("
+                                UPDATE domains
+                                SET renewal_decision = :renewal_decision,
+                                    renewal_decision_expiry = expiry_date,
+                                    renewal_decision_date = :renewal_decision_date,
+                                    " . ($new_notes != "" ? "notes = CONCAT(:new_notes, '\r\n\r\n', notes)," : "") . "
+                                    update_time = :timestamp
+                                WHERE id = :domain_id");
+                            foreach ($bulk_pasted_order(array_keys($bulk_rows), $domain_array) as $bulk_id) {
+                                $row = $bulk_rows[$bulk_id];
+                                if (!DomainMOD\RenewalDecision::isLive($row->active) || !DomainMOD\RenewalDecision::isSetDate($row->expiry_date)) {
+                                    $bulk_skipped[] = $row->domain;
+                                    continue;
+                                }
+                                $bulk_params = array('renewal_decision' => $new_renewal_decision, 'renewal_decision_date' => $time->userToday(),
+                                    'timestamp' => $timestamp, 'domain_id' => $bulk_id);
+                                if ($new_notes != "") $bulk_params['new_notes'] = $new_notes;
+                                $stmt->execute($bulk_params);
+                                $bulk_marked[] = array($row->domain, (string) $row->expiry_date);
+                            }
+
+                            // Nothing a segment reads changes, so the segments' saved results are left as they are
+
+                            $history_op->compare($history_before);
+                            $history_op->finish();
+
+                            if ($pdo->InTransaction()) $pdo->commit();
+
+                            // Each marked domain with the expiry date its decision applies to, so one whose date moved since
+                            // the user looked is easy to spot
+                            if ($bulk_marked) $_SESSION['s_message_success'] .= _('Renewal decisions set') . '<BR>';
+                            $bulk_label = DomainMOD\RenewalDecision::choices()[$new_renewal_decision];
+                            foreach ($bulk_marked as $bulk_mark) {
+                                /* TRANSLATORS: %1$s is a domain, %2$s its renewal decision (Renew, Drop, or Undecided), and %3$s the expiry date the decision is for, such as 2026-12-20. */
+                                $_SESSION['s_message_success'] .= htmlspecialchars(sprintf(_('%1$s: %2$s, for the renewal due %3$s'), $bulk_mark[0], $bulk_label, $bulk_mark[1]), ENT_QUOTES, 'UTF-8') . '<BR>';
+                            }
+                            if ($bulk_skipped) {
+                                $_SESSION['s_message_warning'] .= sprintf(ngettext("%s domain was skipped, since it's Sold or Expired, or its expiry date isn't set:",
+                                    "%s domains were skipped, since they're Sold or Expired, or their expiry date isn't set:", count($bulk_skipped)), number_format(count($bulk_skipped)))
+                                    . ' ' . htmlentities(implode(', ', $bulk_skipped), ENT_QUOTES, 'UTF-8') . '<BR>';
+                            }
+
+                        } catch (DomainMOD\RenewalDecisionRefused $e) {
+
+                            // A restore ran after the form was drawn: nothing was written, and the form shows again without
+                            // a choice, so it's made again for the restored domains
+                            if ($pdo->InTransaction()) $pdo->rollback();
+                            $_SESSION['s_message_danger'] .= $e->getMessage() . '<BR>';
+                            $new_renewal_decision = -1;
+                            $submission_failed = 1;
+
+                        } catch (Exception $e) {
+
+                            if ($pdo->InTransaction()) $pdo->rollback();
+
+                            $log_message = 'Unable to set the renewal decisions';
+                            $log_extra = array('Error' => $e);
+                            $log->critical($log_message, $log_extra);
+
+                            // No message for a conflict, whose own page explains it (see domainmod_restore_is_conflict())
+                            if (!domainmod_restore_is_conflict($e)) $_SESSION['s_message_danger'] .= $log_message . '<BR>';
+
+                            throw $e;
+
+                        }
+
+                    }
+
+                } elseif (($action == "MFS" || $action == "RFS") && !$bulk_investing) {
+
+                    // A form drawn before the 5.01.0 database update was undone (a restore of an older backup)
+                    $_SESSION['s_message_danger'] .= DomainMOD\DomainInvesting::unavailableMessage() . '<BR>';
+                    $submission_failed = 1;
+
+                } elseif ($action == "MFS") {
+
+                    // The prices and listings, checked before anything is locked, and refused as a whole when the form was
+                    // drawn before a restore (its ids may name other marketplaces now)
+                    $bulk_marketplaces = DomainMOD\DomainInvesting::marketplaces($pdo);
+                    $bulk_save = array('0.00', '0.00', 0, array());
+                    if ($bulk_for_sale_stale) {
+                        $_SESSION['s_message_danger'] .= DomainMOD\RestoreGeneration::changedMessage() . '<BR>';
+                        $submission_failed = 1;
+                    } else {
+                        $bulk_save = DomainMOD\DomainInvesting::checkedState($form, array('on' => 1,
+                            'asking' => $new_set_prices ? $new_asking_price : '', 'min' => $new_set_prices ? $new_min_offer : '',
+                            'currency_id' => $new_sale_currency_id, 'listings' => $new_listed), $bulk_marketplaces,
+                            array_column(DomainMOD\DomainInvesting::currencies($pdo), 'id'));
+                        // With "Set prices" ticked, the Currency is required, so a kept amount is never relabelled
+                        if ($bulk_save !== null && $new_set_prices && $new_sale_currency_id === 0) {
+                            $form->addFieldError('new_sale_currency_id', _('Choose the Currency'));
+                            $bulk_save = null;
+                        }
+                        if ($bulk_save === null) $submission_failed = 1;
+                    }
+
+                    if (($submission_failed ?? 0) != 1) {
+
+                        try {
+
+                            // REPEATABLE READ, so the locking reads' next-key locks hold even on a server whose default is READ COMMITTED
+                            $pdo->exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+                            $pdo->beginTransaction();
+
+                            // The action is recorded in the Change History, in the same transaction (see DomainMOD\ChangeHistory)
+                            $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_MFS', $new_notes);
+                            // The domains are locked by the capture, then the marketplaces, then the domains' listings
+                            $history_before = $bulk_history_capture($history_op, $domain_array);
+                            // The listed domains' ids, locked in id order (again, as the capture above locked them), so the
+                            // rows written are the rows captured, even when one was added or replaced since the lookup
+                            $bulk_ids = $bulk_lock_ids($domain_array);
+                            if (count(DomainMOD\DomainInvesting::lockMarketplaces($pdo, array_keys($bulk_save[3]))) !== count($bulk_save[3])) {
+                                throw new DomainMOD\ListingsChanged(DomainMOD\DomainInvesting::marketplaceGoneMessage());
+                            }
+
+                            // Sold and Expired domains are skipped and listed, since a domain marked either is never for sale
+                            $bulk_rows = array();
+                            foreach (array_chunk($bulk_ids, 1000) as $bulk_chunk) {
+                                $stmt = $pdo->prepare("
+                                    SELECT id, domain, active, for_sale
+                                    FROM domains
+                                    WHERE id IN (" . implode(', ', array_fill(0, count($bulk_chunk), '?')) . ")
+                                    ORDER BY id
+                                    FOR UPDATE");
+                                $stmt->execute($bulk_chunk);
+                                foreach ($stmt->fetchAll() as $row) $bulk_rows[(int) $row->id] = $row;
+                            }
+                            $bulk_skipped = array();
+                            $bulk_open = array();
+                            foreach ($bulk_rows as $bulk_id => $row) {
+                                if (DomainMOD\DomainInvesting::isClosedStatus($row->active)) {
+                                    $bulk_skipped[] = $row->domain;
+                                } else {
+                                    $bulk_open[] = $bulk_id;
+                                }
+                            }
+                            $bulk_listings = DomainMOD\DomainInvesting::listings($pdo, $bulk_open, 'update');
+
+                            // for_sale_date comes first: MySQL sets a single-table UPDATE's columns left to right, so
+                            // its IF() has to read for_sale before it's changed
+                            $bulk_set = "for_sale_date = IF(for_sale = '1', for_sale_date, :for_sale_date),
+                                    for_sale = '1',
+                                    update_time = :timestamp";
+                            $bulk_params = array('for_sale_date' => $time->userToday(), 'timestamp' => $timestamp);
+                            if ($new_set_prices) {
+                                $bulk_set .= ",
+                                    asking_price = :asking_price,
+                                    min_offer = :min_offer,
+                                    sale_currency_id = :sale_currency_id";
+                                $bulk_params += array('asking_price' => $bulk_save[0], 'min_offer' => $bulk_save[1],
+                                    'sale_currency_id' => $bulk_save[2]);
+                            }
+                            if ($new_notes != "") {
+                                $bulk_set .= ",
+                                    notes = CONCAT(:new_notes, '\r\n\r\n', notes)";
+                                $bulk_params['new_notes'] = $new_notes;
+                            }
+                            $stmt = $pdo->prepare("
+                                UPDATE domains
+                                SET " . $bulk_set . "
+                                WHERE id = :domain_id");
+                            $bulk_listing_sets = array();
+                            foreach ($bulk_open as $bulk_id) {
+                                $stmt->execute($bulk_params + array('domain_id' => $bulk_id));
+                                // The ticked marketplaces are added, keeping each existing listing and its Listing URL
+                                $bulk_old = $bulk_listings[$bulk_id] ?? array();
+                                $bulk_new = $bulk_old + $bulk_save[3];
+                                ksort($bulk_new);
+                                if ($bulk_new !== $bulk_old) {
+                                    DomainMOD\DomainInvesting::writeListings($pdo, $bulk_id, $bulk_old, $bulk_new, $timestamp);
+                                    $bulk_listing_sets[$bulk_id] = array($bulk_old, $bulk_new);
+                                }
+                            }
+                            $history_op->recordListingsMany($bulk_listing_sets, $bulk_marketplaces);
+
+                            $maint->updateSegments();
+
+                            $history_op->compare($history_before);
+                            $history_op->finish();
+
+                            if ($pdo->InTransaction()) $pdo->commit();
+
+                            if ($bulk_open) $_SESSION['s_message_success'] .= _('Domains marked as for sale') . '<BR>';
+                            if ($bulk_skipped) {
+                                $_SESSION['s_message_warning'] .= sprintf(ngettext("%s domain was skipped, since it's Sold or Expired:",
+                                    "%s domains were skipped, since they're Sold or Expired:", count($bulk_skipped)), number_format(count($bulk_skipped)))
+                                    . ' ' . htmlentities(implode(', ', $bulk_skipped), ENT_QUOTES, 'UTF-8') . '<BR>';
+                            }
+
+                        } catch (DomainMOD\ListingsChanged $e) {
+
+                            if ($pdo->InTransaction()) $pdo->rollback();
+                            $form->addFieldError('new_listed', $e->getMessage());
+                            $submission_failed = 1;
+
+                        } catch (Exception $e) {
+
+                            if ($pdo->InTransaction()) $pdo->rollback();
+
+                            $log_message = 'Unable to mark domains as for sale';
+                            $log_extra = array('Error' => $e);
+                            $log->critical($log_message, $log_extra);
+
+                            // No message for a conflict, whose own page explains it (see domainmod_restore_is_conflict())
+                            if (!domainmod_restore_is_conflict($e)) $_SESSION['s_message_danger'] .= $log_message . '<BR>';
+
+                            throw $e;
+
+                        }
+
+                    }
+
+                } elseif ($action == "RFS") {
+
+                    try {
+
+                        // REPEATABLE READ, so the locking reads' next-key locks hold even on a server whose default is READ COMMITTED
+                        $pdo->exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+                        $pdo->beginTransaction();
+
+                        // The action is recorded in the Change History, in the same transaction (see DomainMOD\ChangeHistory)
+                        $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_RFS', $new_notes);
+                        $history_before = $bulk_history_capture($history_op, $domain_array);
+
+                        // The prices and listings are kept, so a domain can go back on sale in one step
+                        $stmt = $pdo->prepare("
+                            UPDATE domains
+                            SET for_sale = '0',
+                                " . ($new_notes != "" ? "notes = CONCAT(:new_notes, '\r\n\r\n', notes)," : "") . "
+                                update_time = :timestamp
+                            WHERE domain = :each_domain");
+                        if ($new_notes != "") $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
+                        $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                        $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
+
+                        foreach ($domain_array as $bind_each_domain) {
+
+                            $stmt->execute();
+
+                        }
+
+                        $maint->updateSegments();
+
+                        $history_op->compare($history_before);
+                        $history_op->finish();
+
+                        if ($pdo->InTransaction()) $pdo->commit();
+
+                        $_SESSION['s_message_success'] .= _('Domains removed from sale') . '<BR>';
+
+                    } catch (Exception $e) {
+
+                        if ($pdo->InTransaction()) $pdo->rollback();
+
+                        $log_message = 'Unable to remove domains from sale';
                         $log_extra = array('Error' => $e);
                         $log->critical($log_message, $log_extra);
 
@@ -1663,16 +2205,20 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_A', $new_notes);
                         $history_before = $bulk_history_capture($history_op, $domain_array);
 
+                        // A status into or out of Expired or Sold drops the domains' redirect checks (see DomainMOD\RedirectCheck)
+                        DomainMOD\RedirectCheck::bumpForStatus($pdo, $domain_array, '1');
+
                         if ($new_notes != "") {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '1',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '1',
                                     notes = CONCAT(:new_notes, '\r\n\r\n', notes),
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 1, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1685,10 +2231,11 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '1',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '1',
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 1, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1735,16 +2282,20 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_T', $new_notes);
                         $history_before = $bulk_history_capture($history_op, $domain_array);
 
+                        // A status into or out of Expired or Sold drops the domains' redirect checks (see DomainMOD\RedirectCheck)
+                        DomainMOD\RedirectCheck::bumpForStatus($pdo, $domain_array, '2');
+
                         if ($new_notes != "") {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '2',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '2',
                                     notes = CONCAT(:new_notes, '\r\n\r\n', notes),
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 2, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1757,10 +2308,11 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '2',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '2',
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 2, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1807,16 +2359,20 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_PRg', $new_notes);
                         $history_before = $bulk_history_capture($history_op, $domain_array);
 
+                        // A status into or out of Expired or Sold drops the domains' redirect checks (see DomainMOD\RedirectCheck)
+                        DomainMOD\RedirectCheck::bumpForStatus($pdo, $domain_array, '5');
+
                         if ($new_notes != "") {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '5',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '5',
                                     notes = CONCAT(:new_notes, '\r\n\r\n', notes),
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 5, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1829,10 +2385,11 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '5',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '5',
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 5, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1879,16 +2436,20 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_PRn', $new_notes);
                         $history_before = $bulk_history_capture($history_op, $domain_array);
 
+                        // A status into or out of Expired or Sold drops the domains' redirect checks (see DomainMOD\RedirectCheck)
+                        DomainMOD\RedirectCheck::bumpForStatus($pdo, $domain_array, '3');
+
                         if ($new_notes != "") {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '3',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '3',
                                     notes = CONCAT(:new_notes, '\r\n\r\n', notes),
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 3, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1901,10 +2462,11 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '3',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '3',
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 3, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1951,16 +2513,20 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
                         $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_BULK, $_SESSION['s_user_id'], 'bulk_PO', $new_notes);
                         $history_before = $bulk_history_capture($history_op, $domain_array);
 
+                        // A status into or out of Expired or Sold drops the domains' redirect checks (see DomainMOD\RedirectCheck)
+                        DomainMOD\RedirectCheck::bumpForStatus($pdo, $domain_array, '4');
+
                         if ($new_notes != "") {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '4',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '4',
                                     notes = CONCAT(:new_notes, '\r\n\r\n', notes),
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('new_notes', $new_notes, PDO::PARAM_LOB);
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 4, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -1973,10 +2539,11 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $is_submitted === 1) {
 
                             $stmt = $pdo->prepare("
                                 UPDATE domains
-                                SET active = '4',
+                                SET " . DomainMOD\DomainLedger::statusSql($pdo) . "active = '4',
                                     update_time = :timestamp
                                 WHERE domain = :each_domain");
                             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
+                            DomainMOD\DomainLedger::bindStatus($stmt, 4, $time->userToday(), $pdo);
                             $stmt->bindParam('each_domain', $bind_each_domain, PDO::PARAM_STR);
 
                             foreach ($domain_array as $bind_each_domain) {
@@ -2454,6 +3021,12 @@ if ($action == "AD") {
     $breadcrumb_text = _('Mark as Expired');
 } elseif ($action == "S") {
     $breadcrumb_text = _('Mark as Sold');
+} elseif ($action == "MFS") {
+    $breadcrumb_text = _('Mark as For Sale');
+} elseif ($action == "RFS") {
+    $breadcrumb_text = _('Remove from Sale');
+} elseif ($action == "SRD") {
+    $breadcrumb_text = _('Set Renewal Decision');
 } elseif ($action == "A") {
     $breadcrumb_text = _('Mark as Active');
 } elseif ($action == "T") {
@@ -2522,6 +3095,12 @@ echo $layout->calloutTop() . _("The Bulk Updater allows you to add or modify mul
             <h2 class="h5"><?php echo _('The following domains were marked as expired'); ?></h2>
         <?php } elseif ($action == "S") { ?>
             <h2 class="h5"><?php echo _('The following domains were marked as sold'); ?></h2>
+        <?php } elseif ($action == "MFS") { ?>
+            <h2 class="h5"><?php echo _('The following domains were marked as for sale, apart from any skipped above'); ?></h2>
+        <?php } elseif ($action == "RFS") { ?>
+            <h2 class="h5"><?php echo _('The following domains were removed from sale'); ?></h2>
+        <?php } elseif ($action == "SRD") { ?>
+            <h2 class="h5"><?php echo _('The following domains had their renewal decision set, apart from any skipped above'); ?></h2>
         <?php } elseif ($action == "A") { ?>
             <h2 class="h5"><?php echo _('The following domains were marked as active'); ?></h2>
         <?php } elseif ($action == "T") { ?>
@@ -2580,7 +3159,7 @@ if ($bulk_confirm !== null) {
     echo '<div class="alert alert-danger d-flex align-items-start gap-2 py-2">'
         . '<i class="bi bi-exclamation-triangle-fill domainmod-message-icon" aria-hidden="true"></i>'
         . '<div class="domainmod-message-text">' . htmlspecialchars(implode(' ', DomainMOD\BulkDeleteConfirm::domainSentences($bulk_count,
-            $bulk_confirm['subdomains'], $bulk_confirm['ssl_certs'])), ENT_QUOTES, 'UTF-8')
+            $bulk_confirm['subdomains'], $bulk_confirm['ssl_certs'], $bulk_confirm['offers_log'])), ENT_QUOTES, 'UTF-8')
         . ' ' . htmlspecialchars(_("If you don't want to completely remove all traces of the domains from the system, you may be better off marking them as expired instead."), ENT_QUOTES, 'UTF-8') . '</div></div>';
     echo '<h3 class="h6" id="bulk-delete-list-heading">' . htmlspecialchars(_('The domains to delete'), ENT_QUOTES, 'UTF-8') . '</h3>';
     echo '<div class="domainmod-confirm-list mb-3" tabindex="0" role="region" aria-labelledby="bulk-delete-list-heading"><ul class="mb-0">';
@@ -2606,6 +3185,7 @@ if ($bulk_confirm !== null) {
         echo $form->showDropdownTop('action', _('Choose Action'), '', '', '', false, true);
         echo $form->showDropdownOption('', _('Choose Action'), $action);
         echo $form->showDropdownOption('AD', _('Add Domains'), $action);
+        if (DomainMOD\Subdomains::isAvailable($pdo)) echo $form->showDropdownOption(DomainMOD\SubdomainBulk::ACTION, _('Add Subdomains'), $action);
         echo $form->showDropdownOption('AN', _('Add a Note'), $action);
         echo $form->showDropdownOption('FR', _('Renew Domains (Update Expiry Date, Mark as Active, Add Note)'), $action);
         echo $form->showDropdownOption('RENEW', _('Renew Domains (Update Expiry Date Only)'), $action);
@@ -2616,6 +3196,13 @@ if ($bulk_confirm !== null) {
         echo $form->showDropdownOption('PO', _('Mark as Pending (Other)'), $action);
         echo $form->showDropdownOption('E', _('Mark as Expired'), $action);
         echo $form->showDropdownOption('S', _('Mark as Sold'), $action);
+        // The for-sale actions need the 5.01.0 database update's columns
+        if ($bulk_investing) {
+            echo $form->showDropdownOption('MFS', _('Mark as For Sale'), $action);
+            echo $form->showDropdownOption('RFS', _('Remove from Sale'), $action);
+        }
+        // Renew or Drop's action needs its database update's columns
+        if ($bulk_decision) echo $form->showDropdownOption('SRD', _('Set Renewal Decision'), $action);
         echo $form->showDropdownOption('AURNE', _('Mark as Auto-Renewal'), $action);
         echo $form->showDropdownOption('AURND', _('Mark as Manual Renewal'), $action);
         echo $form->showDropdownOption('PRVE', _('Mark as Private WHOIS'), $action);
@@ -2660,6 +3247,11 @@ if ($bulk_confirm !== null) {
                 . '<div class="domainmod-message-text">' . _('Deleting these domains also deletes their custom field data. Any linked SSL certificates are kept without a domain.')
                 // From the 5.0.0 update, their subdomains go with them too
                 . (DomainMOD\Subdomains::isAvailable($pdo) ? ' ' . _('Their subdomains are deleted too, with their links to hosting services.') : '')
+                // From the 5.01.0 update, so are their entries in the offers log (whenever its table is there, as the
+                // delete deletes them then, see DomainMOD\DomainInvesting::deleteForDomains())
+                . (DomainMOD\DomainInvesting::tableExists($pdo, 'domain_offers', 'domain_id') ? ' ' . _("These domains' entries in the offers log are deleted as well.") : '')
+                // and their Profit and Loss entries (whenever that table is there, for the same reason)
+                . (DomainMOD\DomainInvesting::tableExists($pdo, 'domain_transactions', 'domain_id') ? ' ' . _("Their Profit and Loss entries are deleted too, so they drop out of the Profit and Loss report.") : '')
                 . ' ' . _("If you don't want to completely remove all traces of the domains from the system, you may be better off marking them as expired instead.") . '</div></div>';
 
         }
@@ -2819,7 +3411,25 @@ if ($bulk_confirm !== null) {
         for ($years = 1; $years <= 10; $years++) {
             echo $form->showDropdownOption((string) $years, sprintf(ngettext('%s Year', '%s Years', $years), $years), $new_renewal_years);
         }
-        echo $form->showDropdownBottom('');
+        echo $form->showDropdownBottom('', 'new_renewal_years');
+
+        // Profit and Loss: record each renewal at the domain's fee, with a one-use token (see DomainMOD\DomainLedger::bulkRenewal())
+        if ($bulk_ledger) {
+            // A completed post (one with the list of domains) keeps what was ticked, and the Next Step post that first
+            // opens the form, which has no tick box yet, starts from the user's default
+            $bulk_record_ticked = $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['raw_domain_list']) ? $bulk_record_renewals
+                : DomainMOD\DomainLedger::recordRenewalsDefault($pdo);
+            echo $form->showCheckbox('new_record_renewals', '1', _('Record These Renewals in Profit and Loss'),
+                htmlspecialchars(_("Records a renewal at each domain's fee, dated today. Sold domains, domains without a fee, and renewals already recorded are skipped and listed."), ENT_QUOTES, 'UTF-8'),
+                $bulk_record_ticked ? '1' : '', '', '');
+            echo $form->showInputHidden('new_renewals_token', DomainMOD\BulkPreviewTokens::saveToken($_SESSION,
+                DomainMOD\DomainLedger::BULK_TOKENS, $_SESSION['s_user_id'], array('action' => $action,
+                'generation' => (string) DomainMOD\RestoreGeneration::current()), time()));
+        } elseif ((int) ($_POST['new_record_renewals'] ?? 0) === 1) {
+            // Ticked on a form drawn while Profit and Loss was there: kept, so renewing again is refused again rather than
+            // renewing without recording
+            echo $form->showInputHidden('new_record_renewals', '1');
+        }
 
     } elseif ($action == "CPC") {
 
@@ -2948,6 +3558,54 @@ if ($bulk_confirm !== null) {
             echo $form->showDropdownOption($chosen_service, htmlspecialchars(sprintf(_('#%s (no longer exists)'), $chosen_service), ENT_QUOTES, 'UTF-8'), $chosen_service);
         }
         echo $form->showDropdownBottom('', 'new_service_id');
+
+    } elseif ($action == "MFS" && $bulk_investing) {
+
+        // The prices, replaced only with "Set prices" ticked (both together, a blank one meaning no price), and the
+        // marketplaces to add to each domain's listings (see DomainMOD\DomainInvesting)
+        echo $form->showCheckbox('new_set_prices', '1', _('Set prices'), htmlspecialchars(_("Replaces both prices and the currency on every listed domain. Leave it unticked to keep each domain's prices."), ENT_QUOTES, 'UTF-8'), (string) $new_set_prices, '', '');
+        echo $form->showInputText('new_asking_price', _('Asking Price'), htmlspecialchars(_('Optional. Leave it blank for "Make an offer".'), ENT_QUOTES, 'UTF-8'), $new_asking_price, '14', '', '', '', '', '', 'ltr');
+        echo $form->showInputText('new_min_offer', _('Minimum Offer'), '', $new_min_offer, '14', '', '', '', '', '', 'ltr');
+        $bulk_currencies = DomainMOD\DomainInvesting::currencies($pdo);
+        $bulk_currency_id = $_SERVER['REQUEST_METHOD'] == 'POST' ? $new_sale_currency_id : DomainMOD\DomainInvesting::currencyId($pdo, $_SESSION['s_default_currency'] ?? '');
+        echo $form->showDropdownTop('new_sale_currency_id', _('Currency'), '', '', '');
+        echo $form->showDropdownOption('', _('Choose the Currency'), $bulk_currency_id ?: '');
+        foreach ($bulk_currencies as $row) {
+            echo $form->showDropdownOption($row->id, $row->name . ' (' . $row->currency . ')', $bulk_currency_id);
+        }
+        echo $form->showDropdownBottom('', 'new_sale_currency_id');
+        echo '<div class="mb-3"><strong>' . htmlspecialchars(_('Add Listings On'), ENT_QUOTES, 'UTF-8') . '</strong><BR>'
+            . '<span class="form-text">' . htmlspecialchars(_("Added to each domain's listings. Existing listings are kept."), ENT_QUOTES, 'UTF-8') . '</span>'
+            . $form->errorFeedback('new_listed', 'new_listed');
+        foreach (DomainMOD\DomainInvesting::marketplaces($pdo) as $marketplace_id => $marketplace_name) {
+            echo '<div class="form-check"><input class="form-check-input" type="checkbox" name="new_listed[' . (int) $marketplace_id . ']" id="new_listed_' . (int) $marketplace_id . '" value="1"'
+                . (isset($new_listed[(int) $marketplace_id]) ? ' checked' : '') . '><label class="form-check-label" for="new_listed_' . (int) $marketplace_id . '"><bdi>' . $marketplace_name . '</bdi></label></div>';
+        }
+        echo '</div>';
+        echo $form->showInputHidden('new_for_sale_generation', (string) DomainMOD\RestoreGeneration::current());
+
+    } elseif ($action == "SRD" && $bulk_decision) {
+
+        // The decision, applied to each domain for its own expiry date, read when the action runs
+        echo $form->showDropdownTop('new_renewal_decision', _('Renewal Decision'), htmlspecialchars(_('Applies to the renewal each domain is due for now, at its current expiry date. Sold and Expired domains, and domains whose expiry date is not set, are skipped.'), ENT_QUOTES, 'UTF-8'), '', '');
+        // Nothing is chosen at first (or after a form drawn before a restore was refused), so the choice is always made
+        if ($new_renewal_decision === -1) echo $form->showDropdownOption('', _('Choose the Renewal Decision'), '');
+        foreach (DomainMOD\RenewalDecision::choices() as $choice_value => $choice_label) {
+            echo $form->showDropdownOption((string) $choice_value, $choice_label, $new_renewal_decision === -1 ? '' : (string) $new_renewal_decision);
+        }
+        echo $form->showDropdownBottom('', 'new_renewal_decision');
+        echo $form->showInputHidden('new_decision_generation', (string) DomainMOD\RestoreGeneration::current());
+
+    } elseif ($action == "S" && $bulk_ledger) {
+
+        // Mark as Sold's optional Sale Date (Profit and Loss), the closing date of the domains it newly marks Sold
+        echo $form->showInputText('new_bulk_sale_date', _('Sale Date') . ' (YYYY-MM-DD)', htmlspecialchars(_("Optional. The closing date for domains this marks as sold. Domains that are already sold keep theirs. Leave it blank for today."), ENT_QUOTES, 'UTF-8'), $new_bulk_sale_date, '10', '', '', '', '');
+
+    } elseif ($action == "S" && is_string($_POST['new_bulk_sale_date'] ?? null) && trim($_POST['new_bulk_sale_date']) !== '') {
+
+        // A Sale Date entered while Profit and Loss was there is kept, so marking them Sold again is refused again rather
+        // than closing the domains today
+        echo $form->showInputHidden('new_bulk_sale_date', trim($_POST['new_bulk_sale_date']));
 
     } elseif ($action == "CED") {
 
@@ -3121,6 +3779,18 @@ if ($bulk_confirm !== null) {
         } elseif ($action == "S") {
 
             echo $form->showSubmitButton(_('Mark as Sold'), '', '');
+
+        } elseif ($action == "MFS") {
+
+            echo $form->showSubmitButton(_('Mark as For Sale'), '', '');
+
+        } elseif ($action == "RFS") {
+
+            echo $form->showSubmitButton(_('Remove from Sale'), '', '');
+
+        } elseif ($action == "SRD") {
+
+            echo $form->showSubmitButton(_('Set Renewal Decision'), '', '');
 
         } elseif ($action == "AURNE") {
 

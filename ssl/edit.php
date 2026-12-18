@@ -46,7 +46,7 @@ require_once DIR_INC . '/settings/ssl-edit.inc.php';
 $system->authCheck();
 $pdo = $deeb->cnxx;
 
-$del = (int) ($_GET['del'] ?? 0);
+$del = DomainMOD\Form::postedAction('del') ? 1 : 0; // the Danger Zone's delete, posted (see DomainMOD\Layout::dangerZone())
 
 $sslcid = (int) ($_REQUEST['sslcid'] ?? 0);
 $new_domain_id = (int) ($_POST['new_domain_id'] ?? 0);
@@ -63,12 +63,111 @@ $new_expiry_date = is_string($_POST['datepick'] ?? null) ? $_POST['datepick'] : 
 $new_account_id = (int) ($_POST['new_account_id'] ?? 0);
 $new_active = (int) ($_POST['new_active'] ?? 0);
 $new_notes = isset($_POST['new_notes']) ? $sanitize->text($_POST['new_notes']) : '';
+/*
+ * The Order Expiry Date (DomainMOD\SslOrderDate), once the 5.01.0 database update has added it. Only a post with the
+ * field's marker changes it (a form drawn without the field, such as one opened before the update, keeps the stored
+ * date). The marker holds the order date the form was drawn with, so a Save that leaves the field as drawn keeps what's
+ * stored now, and one that changes it is refused when someone else changed it meanwhile.
+ */
+$order_dates_available = DomainMOD\SslOrderDate::isAvailable($pdo);
+$order_date_shown = $order_dates_available && is_string($_POST[DomainMOD\SslOrderDate::MARKER] ?? null);
+$order_date_was = $order_date_shown ? $_POST[DomainMOD\SslOrderDate::MARKER] : '';
+$new_order_expiry_date = is_string($_POST[DomainMOD\SslOrderDate::FIELD] ?? null) ? $_POST[DomainMOD\SslOrderDate::FIELD] : $order_date_was;
+$order_date_valid = !$order_date_shown || $new_order_expiry_date === '' || DomainMOD\SslOrderDate::isValid($new_order_expiry_date);
+$order_date_refused = false;
 
 // Custom Fields. Their values are kept in their own array, keyed by field name, so a field named like one of the
 // settings above (such as notes) can't overwrite it (see DomainMOD\CustomField::inputName()).
 $custom_field = new DomainMOD\CustomField();
 $custom_field_types = $custom_field->getFieldTypes('ssl_cert_fields');
 $new_custom_fields = DomainMOD\CustomField::postedValues(array_keys($custom_field_types), $_POST);
+
+if ($del === 1) {
+
+    // A refusal, like every outcome that doesn't delete, goes back to the edit page, so the POST never draws it
+    $edit_page = WEB_ROOT . '/ssl/edit.php?sslcid=' . $sslcid;
+    $csrf = new DomainMOD\Csrf();
+    $csrf->check($edit_page);
+    $system->readOnlyCheck($edit_page); // read-only users can't delete or change data
+
+    try {
+
+        $pdo->beginTransaction();
+
+        // The delete is recorded in the Change History, in the same transaction (see DomainMOD\ChangeHistory)
+        $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_USER, $_SESSION['s_user_id']);
+
+        // If the record was deleted while the form was open, nothing is deleted. The delete form posts only del and the
+        // token, so the success message's name and type come from the row.
+        $stmt = $pdo->prepare("
+            SELECT `name`, type_id
+            FROM ssl_certs
+            WHERE id = :record_id");
+        $stmt->bindValue('record_id', $sslcid, PDO::PARAM_INT);
+        $stmt->execute();
+        $record = $stmt->fetch();
+        $stmt->closeCursor();
+
+        if (!$record) {
+
+            if ($pdo->InTransaction()) $pdo->rollback();
+            $_SESSION['s_message_danger'] = ($_SESSION['s_message_danger'] ?? '') . _('That SSL certificate no longer exists.') . '<BR>';
+            header("Location: index.php");
+            exit;
+
+        }
+
+        // The delete row, with a snapshot read under the certificate's lock
+        $history_op->deleting('ssl', array($sslcid));
+
+        $stmt = $pdo->prepare("
+            DELETE FROM ssl_certs
+            WHERE id = :sslcid");
+        $stmt->bindValue('sslcid', $sslcid, PDO::PARAM_INT);
+        $stmt->execute();
+
+        $stmt = $pdo->prepare("
+            DELETE FROM ssl_cert_field_data
+            WHERE ssl_id = :sslcid");
+        $stmt->bindValue('sslcid', $sslcid, PDO::PARAM_INT);
+        $stmt->execute();
+
+        $ssl_queue->deleteStatus(array($sslcid));
+
+        $new_name = (string) $record->name;
+        $temp_type = $assets->getSslType((int) $record->type_id);
+
+        $system->checkExistingAssets();
+
+        $history_op->finish();
+
+        if ($pdo->InTransaction()) $pdo->commit();
+
+        $_SESSION['s_message_success'] = $_SESSION['s_message_success'] ?? '';
+        $_SESSION['s_message_success'] .= sprintf(_('SSL Certificate %s (%s) deleted.'), $new_name, $temp_type) . '<BR>';
+
+        header("Location: index.php");
+        exit;
+
+    } catch (Exception $e) {
+
+        if ($pdo->InTransaction()) $pdo->rollback();
+
+        $log_message = 'Unable to delete SSL certificate';
+        $log_extra = array('Error' => $e);
+        $log->critical($log_message, $log_extra);
+
+        // No message for a conflict, whose own page explains it (see domainmod_restore_is_conflict())
+        if (!domainmod_restore_is_conflict($e)) $_SESSION['s_message_danger'] .= $log_message . '<BR>';
+
+        throw $e;
+
+    }
+
+    header('Location: ' . $edit_page);
+    exit;
+
+}
 
 // The Refresh form posts here too, and is handled on its own, before the save handler.
 if ($_SERVER['REQUEST_METHOD'] == 'POST' && ($_POST['refresh_ssl'] ?? '') === '1') {
@@ -195,7 +294,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
     $custom_fields_valid = DomainMOD\CustomField::markInvalidValues($form, $custom_field_types, $new_custom_fields);
 
     if ($date->checkDateFormat($new_expiry_date) && $new_name != "" && $new_account_id !== 0 &&
-        $new_type_id !== 0 && $new_ip_id !== 0 && $new_cat_id !== 0 && $custom_fields_valid
+        $new_type_id !== 0 && $new_ip_id !== 0 && $new_cat_id !== 0 && $custom_fields_valid && $order_date_valid
     ) {
 
         try {
@@ -294,7 +393,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
             // If the record was deleted while the form was open, nothing is saved. A record that's found stays locked
             // until the save ends, so its stored name and domain can be compared with the saved ones below.
             $stmt = $pdo->prepare("
-                SELECT id, `name`, domain_id" . ($subdomains_on ? ", subdomain_id" : "") . "
+                SELECT id, `name`, domain_id" . ($subdomains_on ? ", subdomain_id" : "") . ($order_dates_available ? ", order_expiry_date" : "") . "
                 FROM ssl_certs
                 WHERE id = :record_id
                 FOR UPDATE");
@@ -321,6 +420,19 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
                 header("Location: edit.php?sslcid=" . $sslcid . "");
                 exit;
 
+            }
+
+            // The order date, decided under the certificate's lock: written only when this Save changed it from the date
+            // the form was drawn with, and refused (nothing written) when the stored date no longer matches that one
+            $order_date_write = false;
+            $order_date_final = $order_dates_available ? DomainMOD\SslOrderDate::shown($stored_record->order_expiry_date) : '';
+            if ($order_date_shown && $new_order_expiry_date !== $order_date_was) {
+                if ($order_date_final !== $order_date_was) {
+                    $pdo->rollback();
+                    throw new DomainMOD\SslOrderDateChanged(DomainMOD\SslOrderDate::changedMessage());
+                }
+                $order_date_write = $new_order_expiry_date !== $order_date_final;
+                $order_date_final = $new_order_expiry_date;
             }
 
             // The certificate as it was (already locked above), so only what this Save really changes is recorded
@@ -445,6 +557,13 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
             $stmt->bindValue('sslcid', $sslcid, PDO::PARAM_INT);
             $stmt->execute();
 
+            if ($order_date_write) {
+                $stmt = $pdo->prepare("UPDATE ssl_certs SET order_expiry_date = :order_expiry_date WHERE id = :sslcid");
+                $stmt->bindValue('order_expiry_date', DomainMOD\SslOrderDate::stored($order_date_final), PDO::PARAM_STR);
+                $stmt->bindValue('sslcid', $sslcid, PDO::PARAM_INT);
+                $stmt->execute();
+            }
+
             // The subdomain is written only when this Save changed it (or the domain changed, which clears it), so a Save
             // that left it as drawn never puts back a link someone else changed meanwhile
             if ($subdomains_on && ($new_subdomain_id !== $subdomain_was || $new_domain_id !== $drawn_domain_id)) {
@@ -542,8 +661,21 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
             $fee_row = $fee_status->sslFee($sslcid);
             if ($fee_row && !$fee_status->hasFee($fee_row)) $_SESSION['s_message_warning'] .= $fee_status->sslWarning($fee_row, true) . '<BR>';
 
+            // The order date's notices, from the order date the Save left stored (DomainMOD\SslOrderDate::saveNotices())
+            foreach (DomainMOD\SslOrderDate::saveNotices($new_expiry_date, $order_date_final, $new_active, $time->userToday()) as $order_notice) {
+                $_SESSION['s_message_warning'] .= $order_notice . '<BR>';
+            }
+
             header('Location: edit.php?sslcid=' . $sslcid);
             exit;
+
+        } catch (DomainMOD\SslOrderDateChanged $e) {
+
+            // The order date changed since the form was opened: nothing was written, and the form shows again with the
+            // saved date, which the next Save compares against
+            if ($pdo->InTransaction()) $pdo->rollback();
+            $order_date_refused = true;
+            $form->addFieldError(DomainMOD\SslOrderDate::FIELD, $e->getMessage());
 
         } catch (Exception $e) {
 
@@ -574,6 +706,9 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         }
         if (!$date->checkDateFormat($new_expiry_date)) {
             $form->addFieldError('datepick', _('The expiry date you entered is invalid'));
+        }
+        if (!$order_date_valid) {
+            $form->addFieldError(DomainMOD\SslOrderDate::FIELD, DomainMOD\SslOrderDate::invalidMessage());
         }
 
         // A chosen domain that was deleted while the form was open isn't in the menu any more, so it's marked here
@@ -657,85 +792,23 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         $new_active = $result->active;
         $new_account_id = $result->account_id;
 
-    }
+    } else {
 
-}
-
-if ($del === 1) {
-
-    $csrf = new DomainMOD\Csrf();
-    $csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
-    $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/'); // read-only users can't delete or change data
-
-    try {
-
-        $pdo->beginTransaction();
-
-        // The delete is recorded in the Change History, in the same transaction (see DomainMOD\ChangeHistory)
-        $history_op = (new DomainMOD\ChangeHistory($pdo))->start(DomainMOD\ChangeHistory::SOURCE_USER, $_SESSION['s_user_id']);
-
-        // the record may have been deleted while the form was open; then nothing is saved
-        $stmt = $pdo->prepare("
-            SELECT id
-            FROM ssl_certs
-            WHERE id = :record_id");
-        $stmt->bindValue('record_id', $sslcid, PDO::PARAM_INT);
+        // A certificate that doesn't exist (deleted, or a mistyped or made-up link) goes back to the list with a
+        // message, rather than an empty form
+        $stmt = $pdo->prepare("SELECT id FROM ssl_certs WHERE id = :sslcid");
+        $stmt->bindValue('sslcid', $sslcid, PDO::PARAM_INT);
         $stmt->execute();
-        $record_exists = $stmt->fetchColumn();
+        $cert_exists = $stmt->fetchColumn() !== false;
         $stmt->closeCursor();
 
-        if (!$record_exists) {
+        if (!$cert_exists) {
 
-            if ($pdo->InTransaction()) $pdo->rollback();
             $_SESSION['s_message_danger'] = ($_SESSION['s_message_danger'] ?? '') . _('That SSL certificate no longer exists.') . '<BR>';
             header("Location: index.php");
             exit;
 
         }
-
-        // The delete row, with a snapshot read under the certificate's lock
-        $history_op->deleting('ssl', array($sslcid));
-
-        $stmt = $pdo->prepare("
-            DELETE FROM ssl_certs
-            WHERE id = :sslcid");
-        $stmt->bindValue('sslcid', $sslcid, PDO::PARAM_INT);
-        $stmt->execute();
-
-        $stmt = $pdo->prepare("
-            DELETE FROM ssl_cert_field_data
-            WHERE ssl_id = :sslcid");
-        $stmt->bindValue('sslcid', $sslcid, PDO::PARAM_INT);
-        $stmt->execute();
-
-        $ssl_queue->deleteStatus(array($sslcid));
-
-        $temp_type = $assets->getSslType($new_type_id);
-
-        $system->checkExistingAssets();
-
-        $history_op->finish();
-
-        if ($pdo->InTransaction()) $pdo->commit();
-
-        $_SESSION['s_message_success'] = $_SESSION['s_message_success'] ?? '';
-        $_SESSION['s_message_success'] .= sprintf(_('SSL Certificate %s (%s) deleted.'), $new_name, $temp_type) . '<BR>';
-
-        header("Location: index.php");
-        exit;
-
-    } catch (Exception $e) {
-
-        if ($pdo->InTransaction()) $pdo->rollback();
-
-        $log_message = 'Unable to delete SSL certificate';
-        $log_extra = array('Error' => $e);
-        $log->critical($log_message, $log_extra);
-
-        // No message for a conflict, whose own page explains it (see domainmod_restore_is_conflict())
-        if (!domainmod_restore_is_conflict($e)) $_SESSION['s_message_danger'] .= $log_message . '<BR>';
-
-        throw $e;
 
     }
 
@@ -756,6 +829,25 @@ $stmt->closeCursor();
 // A certificate whose stored domain no longer exists has no domain, so its menu starts on None (Refresh's hidden
 // expected_domain_id below still holds the stored id, for the server's check)
 if ($_SERVER['REQUEST_METHOD'] != 'POST' && $refresh_record && $refresh_record->domain === null) $new_domain_id = 0;
+
+/*
+ * The order date as it's stored now, and the field: drawn from the stored date on a first visit, after a refused Save,
+ * and when the post came from a form drawn without the field (such as one opened before the update, as the domain edit
+ * page's Redirect section works), and otherwise with what was posted and the date the form was first drawn with, so a
+ * form shown again for another field's mistake is still refused if someone else changes the order date meanwhile
+ */
+$order_date_stored = '';
+if ($order_dates_available) {
+    $stmt = $pdo->prepare("SELECT order_expiry_date FROM ssl_certs WHERE id = :sslcid");
+    $stmt->bindValue('sslcid', $sslcid, PDO::PARAM_INT);
+    $stmt->execute();
+    $order_date_stored = DomainMOD\SslOrderDate::shown($stmt->fetchColumn());
+    $stmt->closeCursor();
+    if ($_SERVER['REQUEST_METHOD'] != 'POST' || !$order_date_shown || $order_date_refused) {
+        $new_order_expiry_date = $order_date_stored;
+        $order_date_was = $order_date_stored;
+    }
+}
 ?>
 <?php require_once DIR_INC . '/doctype.inc.php'; ?>
 <?php echo $layout->htmlTag(); ?>
@@ -783,6 +875,7 @@ if (($_SESSION['s_read_only'] ?? '') != '1' && $refresh_record && $ssl_queue->is
     if ($refresh_host_status === 'ok') {
         // TRANSLATORS: %s is the hostname whose certificate Refresh reads, such as example.com.
         $refresh_source = sprintf(_('Updates the expiry date and status from the certificate %s serves now.'), $layout->ltr($refresh_host));
+        if ($order_date_stored !== '') $refresh_source .= ' ' . _("The Order Expiry Date isn't changed.");
     } else {
         $refresh_source = $refresh->refusalMessage($refresh_host_status, $saved_name, $saved_domain);
     }
@@ -844,7 +937,7 @@ echo $form->showFormTop('');
 // whose menus all have nothing to choose from is left out rather than drawn empty. Moving a field to another card is
 // a matter of moving its lines between these blocks.
 ob_start();
-echo $form->showInputText('new_name', _('Host') . ' / ' . _('Label') . ' (100)', '', $unsanitize->text($new_name), '100', '', '1', '', '');
+echo $form->showInputText('new_name', _('Host / Label') . ' (100)', '', $unsanitize->text($new_name), '100', '', '1', '', '');
 
 $stmt = $pdo->prepare("
     SELECT id, domain
@@ -944,6 +1037,7 @@ if ($result) {
 }
 
 echo $form->showInputText('datepick', _('Expiry Date') . ' (YYYY-MM-DD)', '', $new_expiry_date, '10', '', '1', '', '');
+if ($order_dates_available) echo DomainMOD\SslOrderDate::field($form, $new_order_expiry_date, $order_date_was, null, null, true);
 echo $layout->formSection(_('Certificate'), 'certificate', ob_get_clean());
 
 // The saved fee for the certificate's type at its provider, or what's missing, with a link to edit or add it for users
@@ -1027,7 +1121,8 @@ if ($result) {
                 $stmt->execute();
                 $result_data = $stmt->fetch();
                 $stmt->closeCursor();
-                $field_data = $result_data->{$row->field_name};
+                // A certificate without a custom field data row shows the fields blank
+                $field_data = $result_data ? $result_data->{$row->field_name} : '';
 
                 // A Date or Time Stamp that was never set shows blank rather than its placeholder date
                 if (($row->type_id == "4" || $row->type_id == "5") && DomainMOD\Time::isUnset($field_data)) {
@@ -1079,7 +1174,7 @@ echo $form->showFormBottom('');
 // The certificate's Change History, read-only and outside the form, at the same width as the cards above it
 echo '<div class="domainmod-form">' . DomainMOD\ChangeHistoryListColumns::editSection($pdo, 'ssl', $sslcid, (int) ($system->authFlags()['admin'] ?? 0) === 1, false, DomainMOD\SslRefresh::statusLine($pdo, $sslcid)) . '</div>';
 
-$layout->dangerZone(_('SSL Certificate'), $new_name, 'edit.php?sslcid=' . $sslcid . '&del=1', _('Delete this SSL certificate'), sprintf(_('This removes %s and its details from %s. It can\'t be undone.'), '<strong>' . htmlentities(html_entity_decode($new_name, ENT_QUOTES, 'UTF-8'), ENT_QUOTES, 'UTF-8') . '</strong>', SOFTWARE_TITLE));
+$layout->dangerZone(_('SSL Certificate'), $new_name, 'edit.php?sslcid=' . $sslcid, _('Delete this SSL certificate'), sprintf(_('This removes %s and its details from %s. It can\'t be undone.'), '<strong>' . htmlentities(html_entity_decode($new_name, ENT_QUOTES, 'UTF-8'), ENT_QUOTES, 'UTF-8') . '</strong>', SOFTWARE_TITLE));
 ?>
 <?php require_once DIR_INC . '/layout/footer.inc.php'; ?>
 <?php require_once DIR_INC . '/layout/date-picker-footer.inc.php'; ?>

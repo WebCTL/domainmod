@@ -76,7 +76,8 @@ class SubdomainsTest extends TestCase
     public function testTheGenerationLockFileIsShared()
     {
         $source = file_get_contents(DIR_ROOT . '/classes/DomainMOD/RestoreGeneration.php');
-        $this->assertSame(2, substr_count($source, '$lock = self::openLock($folder);'));
+        // current() and write(), and the Sign-in Log's peek() and initialize()
+        $this->assertSame(4, substr_count($source, '$lock = self::openLock($folder);'));
         $this->assertStringContainsString("if (\$lock === false) return @fopen(\$path, 'r');", $source);
         $this->assertStringContainsString('@chmod($path, 0664);', $source);
         // and so is the generation file itself, and the Find task's record of which group started
@@ -109,7 +110,7 @@ class SubdomainsTest extends TestCase
         $lookup = strpos($method, '$this->lookup->fetch($host');
         $this->assertLessThan($lookup, $check);
         $this->assertLessThan(strrpos(substr($method, 0, $lookup), "\$summary['checked']++;"), $check);
-        $this->assertStringContainsString('if ($deadline - microtime(true) < self::FIND_DOMAIN_TIME) {', $find);
+        $this->assertStringContainsString('if ($deadline - microtime(true) < $this->domain_time) {', $find);
     }
 
     public function testANameSitsUnderItsParentOnlyAtALabelBoundary()
@@ -193,6 +194,8 @@ class SubdomainsTest extends TestCase
             $this->assertTrue(RestoreGeneration::matches($value));
             $this->assertFalse(RestoreGeneration::matches(str_repeat('cd', 16)));
             $this->assertFalse(RestoreGeneration::matches(''));
+            $this->assertFalse(RestoreGeneration::valid($value . "\n"));
+            $this->assertFalse(RestoreGeneration::matches($value . "\n"));
             $this->assertFalse(RestoreGeneration::write('not a generation'));
 
             // A malformed file never reads as a known value: it's replaced with a new random one

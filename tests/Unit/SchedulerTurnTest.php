@@ -131,6 +131,12 @@ class SchedulerTurnTest extends TestCase
             {
                 return self::$start;
             }
+
+            public $logged = array();
+            protected function logCronProblem($message, $e)
+            {
+                $this->logged[] = $message;
+            }
         };
         $scheduler::$start = $start;
         return $scheduler;
@@ -139,6 +145,13 @@ class SchedulerTurnTest extends TestCase
     private function eligible()
     {
         return array_fill_keys(Scheduler::TURN_TASKS, 'eligible');
+    }
+
+    // Every task eligible but Check Redirects (5.01.0), which has nothing due, so the turn after the Watch List wraps
+    // round to the Domain Queue, as it did before Check Redirects joined the turns
+    private function eligibleWithoutRedirects()
+    {
+        return array('redirect-check' => 'passed') + $this->eligible();
     }
 
     private function stored()
@@ -152,6 +165,111 @@ class SchedulerTurnTest extends TestCase
         (new \ReflectionProperty(Scheduler::class, 'turn'))->setValue(null, array('owner' => '', 'handle' => null,
             'turn_lock' => false, 'claims' => array(), 'pointer' => '', 'stored' => '', 'ran' => array_fill_keys($ran, true),
             'locked_out' => false, 'due' => $ran));
+    }
+
+    // A due turn task whose work check throws keeps its error through a turn that's taken (see takeTurn()), so the runner
+    // records it as failed rather than running it, and nothing keeps time for it
+    public function testAWorkCheckThatThrowsIsKeptWhenTheTurnIsTaken()
+    {
+        ini_set('max_execution_time', '30');
+        $pdo = $this->pdo(array('FROM scheduler' => array(array(array('slug' => 'domain-refresh', 'active' => '1'),
+            array('slug' => 'ssl-refresh', 'active' => '1'), array('slug' => 'watch-list', 'active' => '1')))));
+        $scheduler = new class($pdo) extends Scheduler {
+            public function __construct($pdo)
+            {
+                $this->deeb = (object) array('cnxx' => $pdo);
+            }
+
+            protected function taskFor($slug)
+            {
+                return new TurnStandInTask($slug, $slug === 'ssl-refresh');
+            }
+
+            protected static function randomTurn()
+            {
+                return 'domain-refresh';
+            }
+        };
+
+        $owner = $scheduler->turn(array('domain-refresh', 'ssl-refresh', 'watch-list'));
+        $this->assertSame('domain-refresh', $owner);
+        $faults = $scheduler->turnFaults();
+        $this->assertArrayHasKey('ssl-refresh', $faults);
+        $this->assertInstanceOf(\RuntimeException::class, $faults['ssl-refresh']);
+        $this->assertSame(array('domain-refresh', 'watch-list'), (new \ReflectionProperty(Scheduler::class, 'turn'))->getValue()['due']);
+        $scheduler->finishTurn();
+    }
+
+    // A due task left out of the turns whose check for work throws while the turn is worked out keeps its error for the
+    // runner to record, since it's still due, rather than only being logged
+    public function testALeftOutDueTaskWhoseCheckThrowsIsKeptForTheRunner()
+    {
+        ini_set('max_execution_time', '30');
+        $pdo = $this->pdo(array('FROM scheduler' => array(array(array('slug' => 'domain-refresh', 'active' => '1'),
+            array('slug' => 'ssl-refresh', 'active' => '1'), array('slug' => 'ssl-find', 'active' => '1')))));
+        $scheduler = new class($pdo) extends Scheduler {
+            public $logged = array();
+
+            public function __construct($pdo)
+            {
+                $this->deeb = (object) array('cnxx' => $pdo);
+            }
+
+            protected function taskFor($slug)
+            {
+                return $slug === 'ssl-find' ? new LeftOutTurnStandInTask($slug, true) : new TurnStandInTask($slug, false);
+            }
+
+            protected static function randomTurn()
+            {
+                return 'domain-refresh';
+            }
+
+            protected function logCronProblem($message, $e)
+            {
+                $this->logged[] = $message;
+            }
+        };
+
+        $scheduler->turn(array('domain-refresh', 'ssl-refresh', 'ssl-find'));
+        $faults = $scheduler->turnFaults();
+        $this->assertArrayHasKey('ssl-find', $faults);
+        $this->assertInstanceOf(\RuntimeException::class, $faults['ssl-find']);
+        $this->assertSame(array(), $scheduler->logged);
+        $scheduler->finishTurn();
+    }
+
+    // A query that throws while the turn is worked out takes no turn, and is logged and noted, so the runner fails the run
+    public function testATurnQueryThatThrowsIsNotedForTheRunner()
+    {
+        ini_set('max_execution_time', '30');
+        $pdo = $this->pdo(array('FROM scheduler' => function () {
+            throw new \PDOException('query interrupted');
+        }));
+        $scheduler = new class($pdo) extends Scheduler {
+            public $logged = array();
+
+            public function __construct($pdo)
+            {
+                $this->deeb = (object) array('cnxx' => $pdo);
+            }
+
+            protected function taskFor($slug)
+            {
+                return new TurnStandInTask($slug, false);
+            }
+
+            protected function logCronProblem($message, $e)
+            {
+                $this->logged[] = $message;
+            }
+        };
+
+        $this->assertSame('', $scheduler->turn(array('domain-refresh', 'ssl-refresh')));
+        $this->assertSame(array('The scheduled tasks\' turns could not be worked out'), $scheduler->logged);
+        $this->assertTrue($scheduler->claimFailed());
+        $this->assertFalse($scheduler->claimFailed());
+        $scheduler->finishTurn();
     }
 
     public function testARunThatFindsTheTurnHeldRunsOnlyTheTurnTasksItCanClaim()
@@ -196,6 +314,23 @@ class SchedulerTurnTest extends TestCase
         $this->assertNull((new \ReflectionProperty(Scheduler::class, 'turn'))->getValue());
     }
 
+    // On Check Redirects' turn, the Watch List before it keeps Check Redirects' needs out of its own budget, as the other
+    // turn tasks do for the ones after them
+    public function testTheWatchListKeepsTimeForCheckRedirectsOnItsTurn()
+    {
+        file_put_contents(DIR_TEMP . '/scheduler-turn', 'redirect-check');
+        $pdo = $this->pdo();
+        $scheduler = $this->scheduler($pdo);
+
+        $this->assertSame('redirect-check', $scheduler->take($this->eligible()));
+        $this->assertSame(\DomainMOD\RedirectCheck::REDIRECT_NEEDS, Scheduler::reserveFor('watch-list'));
+        $this->assertSame(0, Scheduler::reserveFor('redirect-check'));
+        $scheduler->finishTurn();
+
+        $source = preg_replace('/\s+/', ' ', (string) file_get_contents(DIR_ROOT . '/classes/DomainMOD/WatchCheck.php'));
+        $this->assertStringContainsString("if (!\$run_now) \$budget = min(\$budget, max(0, \$remaining - Scheduler::reserveFor('watch-list')));", $source);
+    }
+
     public function testTheHolderClaimsItsOwnerAtOnceAndItsOtherTasksAsItReachesThem()
     {
         file_put_contents(DIR_TEMP . '/scheduler-turn', 'ssl-queue');
@@ -236,7 +371,7 @@ class SchedulerTurnTest extends TestCase
         $pdo = $this->pdo();
         $scheduler = $this->scheduler($pdo);
 
-        $this->assertSame('domain-queue', $scheduler->take($this->eligible()));
+        $this->assertSame('domain-queue', $scheduler->take($this->eligibleWithoutRedirects()));
         $this->assertSame(array('', 'watch-list', 'domain-queue'), $this->parts($pdo, 'GET_LOCK'));
         $this->assertTrue($scheduler->leftToOtherRun('watch-list'));
         Scheduler::noteRan('domain-queue');
@@ -246,7 +381,7 @@ class SchedulerTurnTest extends TestCase
         // Let go of before this run reaches it, the Watch List is claimed and run here after all, but with only the time
         // left after the owner, so it doesn't count as its turn
         $scheduler = $this->scheduler($pdo);
-        $this->assertSame('domain-queue', $scheduler->take($this->eligible()));
+        $this->assertSame('domain-queue', $scheduler->take($this->eligibleWithoutRedirects()));
         $this->held = array();
         $this->assertFalse($scheduler->leftToOtherRun('watch-list'));
         Scheduler::noteRan('domain-queue');
@@ -256,7 +391,7 @@ class SchedulerTurnTest extends TestCase
 
         // With every eligible task claimed elsewhere, no task owns the run
         $this->held = Scheduler::TURN_TASKS;
-        $this->assertSame('', $this->scheduler($this->pdo())->take($this->eligible()));
+        $this->assertSame('', $this->scheduler($this->pdo())->take($this->eligibleWithoutRedirects()));
     }
 
     public function testTheHolderMovesTheTurnOnlyWhenTheTaskItPointsAtRanInIt()
@@ -310,7 +445,7 @@ class SchedulerTurnTest extends TestCase
             },
         ));
         $scheduler = $this->scheduler($pdo);
-        $this->assertSame('watch-list', $scheduler->take($this->eligible()));
+        $this->assertSame('watch-list', $scheduler->take($this->eligibleWithoutRedirects()));
         $this->assertSame(array('', '', 'watch-list'), $this->parts($pdo, 'GET_LOCK'));
 
         // A claim by a run that isn't holding the turn says nothing about it, so it's tried again
@@ -325,7 +460,7 @@ class SchedulerTurnTest extends TestCase
                 return array(array('got' => ++$tries > 1 ? 1 : 0));
             },
         ));
-        $this->assertSame('domain-queue', $this->scheduler($pdo)->take($this->eligible()));
+        $this->assertSame('domain-queue', $this->scheduler($pdo)->take($this->eligibleWithoutRedirects()));
         $this->third = array();
 
         // A claim the holder has on a task that isn't due in this run still means the turn is really held
@@ -341,7 +476,7 @@ class SchedulerTurnTest extends TestCase
         $pdo = $this->pdo();
         $scheduler = $this->scheduler($pdo);
         $started = microtime(true);
-        $this->assertSame('', $scheduler->take($this->eligible()));
+        $this->assertSame('', $scheduler->take($this->eligibleWithoutRedirects()));
         $this->assertGreaterThanOrEqual(Scheduler::TURN_RETRY_WAIT, microtime(true) - $started);
         $this->assertLessThan(Scheduler::TURN_RETRY_WAIT + 1, microtime(true) - $started);
         $this->assertFalse($scheduler->leftToOtherRun('watch-list'));
@@ -468,6 +603,9 @@ class SchedulerTurnTest extends TestCase
 
         $this->assertSame('', $scheduler->take($this->eligible()));
         $this->assertSame(array(''), $this->parts($pdo, 'RELEASE_LOCK'));
+        // The error is logged and noted, so the runner fails the run
+        $this->assertSame(array('A scheduled task\'s turn claim could not be taken'), $scheduler->logged);
+        $this->assertTrue($scheduler->claimFailed());
         $this->assertFalse($scheduler->leftToOtherRun('watch-list'));
         $handle = fopen(DIR_TEMP . '/scheduler-turn', 'r');
         $this->assertTrue(flock($handle, LOCK_EX | LOCK_NB));
@@ -554,4 +692,36 @@ class SchedulerTurnTest extends TestCase
         $this->assertSame($sorted, array_keys($seen));
     }
 
+}
+
+// A turn task with work, whose work check throws when $fails is set
+class TurnStandInTask extends \DomainMOD\ScheduledTask
+{
+    protected $task_slug;
+    protected $fails;
+
+    public function __construct($slug, $fails)
+    {
+        $this->task_slug = $slug;
+        $this->fails = $fails;
+    }
+
+    public function slug() { return $this->task_slug; }
+    public function name() { return $this->task_slug; }
+    public function description() { return $this->task_slug; }
+    public function logLabel() { return $this->task_slug; }
+    public function run(\DomainMOD\TaskContext $context) { return \DomainMOD\TaskResult::success(); }
+    public function takesTurns() { return true; }
+
+    public function hasWork(\PDO $pdo)
+    {
+        if ($this->fails) throw new \RuntimeException('x');
+        return true;
+    }
+}
+
+// A turn task that's always left out of the turns (as Find Missing SSL Certificates is when it isn't ready)
+class LeftOutTurnStandInTask extends TurnStandInTask
+{
+    public function leftOutOfTurns(\PDO $pdo) { return true; }
 } //@formatter:on

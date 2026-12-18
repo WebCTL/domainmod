@@ -36,7 +36,7 @@ require_once DIR_INC . '/debug.inc.php';
 $system->authCheck();
 $system->checkAdminUser($_SESSION['s_is_admin'] ?? 0);
 $csrf = new DomainMOD\Csrf();
-$csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
+$csrf->checkPost(WEB_ROOT . '/admin/tools/');
 $pdo = $deeb->cnxx;
 
 $first_name = $_SESSION['s_first_name'];
@@ -48,6 +48,14 @@ require_once DIR_INC . '/email/send-test-email.inc.php';
 if ($email_sent ?? false) { // set by send-test-email.inc.php
 
     $_SESSION['s_message_success'] .= _("Test Email Sent!") . "<BR>";
+
+} elseif (($email_failure ?? '') === 'not_allowed') {
+
+    $_SESSION['s_message_danger'] .= sprintf(_("%s couldn't send the test email because the SMTP server's address or port isn't allowed. Check SMTP Server and SMTP Server Port in Administration -> System Settings."), SOFTWARE_TITLE) . "<BR>";
+
+} elseif (($email_failure ?? '') === 'local') {
+
+    $_SESSION['s_message_danger'] .= sprintf(_("%s couldn't send the test email because of a problem on this server. See System Information, or PHP's error log, for the reason."), SOFTWARE_TITLE) . "<BR>";
 
 } else {
 

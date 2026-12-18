@@ -48,24 +48,31 @@ $pdo = $deeb->cnxx;
 $queue_rdap_available = $queue->getRdapApiRegistrarId() > 0;
 $queue_fix_available = $queue->getEditedCreationTypeId() > 0;
 $ssl_queue_available = $ssl_queue->isAvailable();
+// From the 5.01.0 update, pending lists and domains keep why they're waiting (see DomainQueue::lastErrorValue())
+$queue_last_error_available = DomainMOD\DomainQueue::lastErrorAvailable($pdo);
 $read_only = ($_SESSION['s_read_only'] ?? '') == '1';
 
+/*
+ * A delete's first step (dell, deld) is a link that only asks the question. The actions themselves (really_dell,
+ * really_deld, and really_clear) are posted with the session's security token, since following a link never runs an
+ * action, so the same names in an address are ignored (see DomainMOD\Form::postedAction()).
+ */
 $list_id = (int) ($_GET['list_id'] ?? 0);
 $dell = (int) ($_GET['dell'] ?? 0);
-$really_dell = (int) ($_GET['really_dell'] ?? 0);
+$really_dell = DomainMOD\Form::postedAction('really_dell') ? 1 : 0;
 
 $domain_id = (int) ($_GET['domain_id'] ?? 0);
 $deld = (int) ($_GET['deld'] ?? 0);
-$really_deld = (int) ($_GET['really_deld'] ?? 0);
+$really_deld = DomainMOD\Form::postedAction('really_deld') ? 1 : 0;
 
-$really_clear = (int) ($_GET['really_clear'] ?? 0);
+$really_clear = DomainMOD\Form::postedAction('really_clear') ? 1 : 0;
 $s = isset($_GET['s']) ? $sanitize->text($_GET['s']) : '';
 $export_data = (int) ($_GET['export_data'] ?? 0);
 
 $result_lists = $pdo->query("
     SELECT dql.id, dql.api_registrar_id, dql.domain_count, dql.owner_id, dql.registrar_id, dql.account_id,
         dql.processing, dql.ready_to_import, dql.finished, dql.copied_to_history, dql.created_by,
-        dql.insert_time, r.name AS registrar_name, ra.username AS username, o.name AS owner, ar.name AS api_registrar_name
+        " . ($queue_last_error_available ? "dql.last_attempt, dql.last_error, " : "") . "dql.insert_time, r.name AS registrar_name, ra.username AS username, o.name AS owner, ar.name AS api_registrar_name
     FROM domain_queue_list AS dql, registrars AS r, registrar_accounts AS ra, owners AS o, api_registrars AS ar
     WHERE dql.registrar_id = r.id
       AND dql.account_id = ra.id
@@ -77,7 +84,8 @@ $result_domains = $pdo->query("
     SELECT dq.id, dq.api_registrar_id, dq.domain_id, dq.owner_id, dq.registrar_id, dq.account_id, dq.domain,
         dq.tld, dq.expiry_date, dq.cat_id, dq.dns_id, dq.ip_id, dq.autorenew, dq.privacy,
         dq.processing, dq.ready_to_import, dq.finished, dq.already_in_domains, dq.already_in_queue, dq.invalid_domain,
-        dq.copied_to_history, dq.message, dq.created_by, dq.insert_time, r.name AS registrar_name,
+        dq.copied_to_history, dq.message, " . ($queue_last_error_available ? "dq.last_attempt, dq.last_error, " : "") . "dq.created_by,
+        dq.insert_time, r.name AS registrar_name,
         ra.username AS username, o.name AS owner, ar.name AS api_registrar_name
     FROM domain_queue AS dq
     JOIN api_registrars AS ar ON dq.api_registrar_id = ar.id
@@ -119,9 +127,12 @@ if ($export_data === 1) {
 
             foreach ($result_lists as $row_lists) {
 
+                // A list finished without its domains (Freenom's, whose API has shut down) gives its reason instead
+                $finished_reason = $queue->getFinishedListReason($row_lists->last_error ?? '');
+
                 if ($row_lists->finished == '1') {
 
-                    $export_processing = _('Domains Added To Queue');
+                    $export_processing = $finished_reason != '' ? $finished_reason : _('Domains Added To Queue');
 
                 } else {
 
@@ -132,6 +143,10 @@ if ($export_data === 1) {
                     } else {
 
                         $export_processing = _('Pending');
+                        // The registrar's message is stored as plain text, not HTML-escaped text, so it's never decoded
+                        // (Export::decoded() keeps the export from decoding an &amp; in it)
+                        $export_reason = $queue->getLastErrorMessage($row_lists->last_error ?? '');
+                        if ($export_reason != '') $export_processing = DomainMOD\Export::decoded($export_processing . ': ' . $export_reason);
 
                     }
 
@@ -237,7 +252,12 @@ if ($export_data === 1) {
                     } else {
 
                         $export_processing = _('Pending');
-                        if ($row_domains->message != '') $export_processing .= ': ' . $queue->getRdapMessage($row_domains->message);
+                        if ($row_domains->message != '') {
+                            $export_processing .= ': ' . $queue->getRdapMessage($row_domains->message);
+                        } elseif (($row_domains->last_error ?? '') != '') {
+                            // stored as plain text, as for the lists above
+                            $export_processing = DomainMOD\Export::decoded($export_processing . ': ' . $queue->getLastErrorMessage($row_domains->last_error));
+                        }
 
                     }
 
@@ -431,7 +451,7 @@ if ($export_data === 1) {
 
 if ($really_clear === 1) {
 
-    $csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
+    $csrf->check(WEB_ROOT . '/queue/'); // a refused request goes back to the queue, as each action does
     $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/'); // read-only users can't delete or change data
 
     $queue->clearFinished();
@@ -444,30 +464,33 @@ if ($really_clear === 1) {
 }
 
 /*
- * A delete's second step: the question, then Yes, Delete (which carries the CSRF token) and a plain Cancel link back to
- * the queue in the alert's own colour, side by side, wrapping on narrow screens
+ * A delete's second step: the question, then Yes, Delete (which posts the delete, with the CSRF token) and a plain Cancel
+ * link back to the queue in the alert's own colour, side by side, wrapping on narrow screens
  */
-$delete_confirmation = function ($question, $url) use ($layout) {
+$delete_confirmation = function ($question, $fields) use ($layout) {
     return $question . '<div class="d-flex flex-wrap align-items-center gap-3 mt-2">'
-        . $layout->linkButton($url, _('Yes, Delete'), 'primary') . '<a class="alert-link" href="index.php">' . _('Cancel') . '</a></div>';
+        . $layout->postButton('index.php', _('Yes, Delete'), 'primary', '', $fields) . '<a class="alert-link" href="index.php">' . _('Cancel') . '</a></div>';
 };
 
 if ($dell === 1 && $list_id !== 0) {
 
     $_SESSION['s_message_danger'] .= $delete_confirmation(_('Are you sure you want to delete this Domain List from the Queue?'),
-        'index.php?really_dell=1&list_id=' . $list_id . '&' . $csrf->query());
+        array('really_dell' => '1', 'list_id' => (string) $list_id));
 
 }
 
-if ($really_dell === 1 && $list_id !== 0) {
+// The posted delete reads the list it deletes from its own form
+$posted_list_id = (int) ($_POST['list_id'] ?? 0);
 
-    $csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
+if ($really_dell === 1 && $posted_list_id !== 0) {
+
+    $csrf->check(WEB_ROOT . '/queue/'); // a refused request goes back to the queue, as each action does
     $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/'); // read-only users can't delete or change data
 
     $stmt = $pdo->prepare("
         DELETE FROM domain_queue_list
         WHERE id = :list_id");
-    $stmt->bindValue('list_id', $list_id, PDO::PARAM_INT);
+    $stmt->bindValue('list_id', $posted_list_id, PDO::PARAM_INT);
     $stmt->execute();
 
     $_SESSION['s_message_success'] .= _('Domain List deleted from Queue') . '<BR>';
@@ -480,19 +503,22 @@ if ($really_dell === 1 && $list_id !== 0) {
 if ($deld === 1 && $domain_id !== 0) {
 
     $_SESSION['s_message_danger'] .= $delete_confirmation(_('Are you sure you want to delete this Domain from the Queue?'),
-        'index.php?really_deld=1&domain_id=' . $domain_id . '&' . $csrf->query());
+        array('really_deld' => '1', 'domain_id' => (string) $domain_id));
 
 }
 
-if ($really_deld === 1 && $domain_id !== 0) {
+// The posted delete reads the domain it deletes from its own form
+$posted_domain_id = (int) ($_POST['domain_id'] ?? 0);
 
-    $csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
+if ($really_deld === 1 && $posted_domain_id !== 0) {
+
+    $csrf->check(WEB_ROOT . '/queue/'); // a refused request goes back to the queue, as each action does
     $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/'); // read-only users can't delete or change data
 
     $stmt = $pdo->prepare("
         DELETE FROM domain_queue
         WHERE id = :domain_id");
-    $stmt->bindValue('domain_id', $domain_id, PDO::PARAM_INT);
+    $stmt->bindValue('domain_id', $posted_domain_id, PDO::PARAM_INT);
     $stmt->execute();
 
     $queue->checkDomainQueue();
@@ -577,13 +603,14 @@ $waiting_badge = function ($count) {
  */
 $layout->setPageAddAction($queue_rdap_available ? _('Add Domains Using an API') : _('Add Domains To Queue'), $web_root . '/queue/add/');
 if ($queue_rdap_available) $layout->addPageAddMenuItem(_('Add Domains Without an API'), $web_root . '/queue/add/rdap.php', 'bi-list-check');
-// Clearing asks first (the confirmation names the queue, as both cards have one), then goes straight to the clear with
-// its CSRF token
+// Clearing asks first (the confirmation names the queue, as both cards have one), then posts the clear with its CSRF
+// token
 if ($result_domains) {
-    $layout->addPageAction(_('Clear Completed'), 'index.php?really_clear=1&' . $csrf->query(), 'bi-check2-all',
+    $layout->addPageAction(_('Clear Completed'), 'index.php', 'bi-check2-all',
         array('confirm' => array('title' => _('Domain Queue'), 'button' => _('Clear Completed'),
             'message' => _('Are you sure you want to clear completed items from the queue?') . ' '
-                . _('Before clearing the queue you should review the results to make sure that everything is correct.'))));
+                . _('Before clearing the queue you should review the results to make sure that everything is correct.')),
+            'fields' => array('really_clear' => '1')));
 }
 if ($result_lists) $layout->addPageAction(_('Export Lists'), 'index.php?s=lists&export_data=1', 'bi-download');
 if ($result_domains) $layout->addPageAction(_('Export Domains'), 'index.php?s=domains&export_data=1', 'bi-download'); ?>
@@ -635,18 +662,20 @@ if ($result_lists) { ?>
         </thead>
         <tbody><?php
 
-        foreach ($result_lists as $row_lists) { ?>
+        foreach ($result_lists as $row_lists) {
+
+            // A list finished without its domains (Freenom's, whose API has shut down) gives its reason instead
+            $finished_reason = $queue->getFinishedListReason($row_lists->last_error ?? ''); ?>
 
             <tr>
             <td>
                 <?php echo $row_lists->registrar_name; ?>, <?php echo $row_lists->owner; ?>
                 (<?php echo $row_lists->username; ?>)
             </td>
-            <td>
-                <?php
+            <td><div class="domainmod-queue-status"><?php
                 if ($row_lists->finished == '1') {
 
-                    echo _('Domains Added To Queue');
+                    echo $finished_reason != '' ? htmlspecialchars($finished_reason, ENT_QUOTES, 'UTF-8') : _('Domains Added To Queue');
 
                 } else {
 
@@ -657,14 +686,15 @@ if ($result_lists) { ?>
                     } else {
 
                         echo _('Pending');
+                        echo $queue->getLastErrorHtml($row_lists->last_error ?? '', $row_lists->last_attempt ?? '');
 
                     }
 
-                } ?>
+                } ?></div>
             </td>
             <td>
                 <?php
-                if ($row_lists->domain_count == '0') {
+                if ($row_lists->domain_count == '0' && $finished_reason == '') {
 
                     $to_display = _('Pending');
 
@@ -774,7 +804,11 @@ if ($result_domains) {
                     } else {
 
                         echo _('Pending');
-                        if ($row_domains->message != '') echo '<BR>' . $queue->getRdapMessageHtml($row_domains->message);
+                        if ($row_domains->message != '') {
+                            echo '<BR>' . $queue->getRdapMessageHtml($row_domains->message);
+                        } else {
+                            echo $queue->getLastErrorHtml($row_domains->last_error ?? '', $row_domains->last_attempt ?? '');
+                        }
 
                     }
 
@@ -910,12 +944,14 @@ if ($ssl_queue_available) {
 
     $layout->setPageAddAction(_('Add SSL Certificates'), $web_root . '/queue/add/ssl.php');
     if ($completed_count > 0) {
-        $layout->addPageAction(_('Clear Completed'), 'ssl/index.php?really_clear=1&' . $csrf->query(), 'bi-check2-all',
+        $layout->addPageAction(_('Clear Completed'), 'ssl/index.php', 'bi-check2-all',
             array('confirm' => array('title' => _('SSL Queue'), 'button' => _('Clear Completed'),
                 'message' => _('Are you sure you want to clear completed items from the queue?') . ' '
-                    . _('Before clearing the queue you should review the results to make sure that everything is correct.'))));
+                    . _('Before clearing the queue you should review the results to make sure that everything is correct.')),
+                'fields' => array('really_clear' => '1')));
     }
-    if ($failed_count > 0 && !$read_only) $layout->addPageAction(_('Retry Failed'), 'ssl/index.php?really_retry=1&' . $csrf->query(), 'bi-arrow-repeat');
+    if ($failed_count > 0 && !$read_only) $layout->addPageAction(_('Retry Failed'), 'ssl/index.php', 'bi-arrow-repeat',
+        array('post' => true, 'fields' => array('really_retry' => '1')));
     if ($ssl_rows) $layout->addPageAction(_('Export'), 'ssl/index.php?export_data=1', 'bi-download'); ?>
     <div class="card card-outline card-danger mb-4">
         <div class="card-header d-flex flex-wrap align-items-center gap-2">

@@ -26,14 +26,18 @@ require_once DIR_INC . '/config.inc.php';
 require_once DIR_INC . '/software.inc.php';
 require_once DIR_ROOT . '/vendor/autoload.php';
 
+// A sign-in's response is ended early with its length (see DomainMOD\System::finishResponse()), so it's never compressed
+ini_set('zlib.output_compression', '0');
+
 /*
  * The restore lock (see _includes/restore-gate.inc.php), taken before anything reads the database. Every sign-in
  * comes through here, and only an upgrade request takes the lock exclusively: it's recognised without the database, by
- * its upgrade action and its security token checked against the session (not the session's administrator flag, which
- * this page sets only after the upgrade, on a fresh sign-in), and the sign-in and live administrator checks below
- * then run under the lock. Everything else takes it shared, as any page does.
+ * its posted upgrade action (Upgrade Database posts u=1, see DomainMOD\Notice::upgradeBody()) and its security token
+ * checked against the session (not the session's administrator flag, which this page sets only after the upgrade, on a
+ * fresh sign-in), and the sign-in and live administrator checks below then run under the lock. Everything else takes it
+ * shared, as any page does. The upgrade below reads the same posted action, so it never runs under the shared lock.
  */
-$upgrade_request = ($_GET['u'] ?? '') === '1' && ($_SESSION['s_is_logged_in'] ?? 0) == 1 && (new DomainMOD\Csrf())->isValid();
+$upgrade_request = DomainMOD\Form::postedAction('u') && ($_SESSION['s_is_logged_in'] ?? 0) == 1 && (new DomainMOD\Csrf())->isValid();
 if ($upgrade_request) {
     // The session is let go while the lock is waited for, so a restore in another tab that needs this session to send
     // its answer (Backup & Restore, see there) never waits on this request while it waits on the restore
@@ -67,7 +71,8 @@ $legacy_temp_files = $system->removeLegacyTempFiles();
 
 $_SESSION['s_running_login_checks'] = '1';
 
-$upgrade_approved = $_GET['u'] ?? '';
+// Following a link never runs an action, so only Upgrade Database's POST approves the upgrade, never u=1 in an address
+$upgrade_approved = DomainMOD\Form::postedAction('u') ? '1' : '';
 
 /*
  * If the database and software versions are different and the user hasn't already approved the upgrade, send them to
@@ -109,7 +114,7 @@ if ($upgrade_waiting && $upgrade_approved != '1') {
 
 } elseif ($upgrade_waiting && $upgrade_approved == '1') {
 
-    // Approving the upgrade changes the database, so the "Upgrade Database" link carries the security token.
+    // Approving the upgrade changes the database, so the "Upgrade Database" button posts the security token.
     $csrf = new DomainMOD\Csrf();
     $csrf->check('notice.php?a=u');
 
@@ -208,6 +213,18 @@ $_SESSION['s_display_domain_owner'] = $result->display_domain_owner;
 $_SESSION['s_display_domain_lock'] = $result->display_domain_lock ?? '0';
 // The Live DNS column (DomainMOD\LiveDns) comes with the 4.27.0 database update too, and is off until then
 $_SESSION['s_display_domain_live_dns'] = $result->display_domain_live_dns ?? '0';
+$_SESSION['s_display_domain_health'] = $result->display_domain_health ?? '0';
+// The for-sale columns (DomainMOD\DomainInvesting) come with the 5.01.0 database update, and are off until then
+$_SESSION['s_display_domain_for_sale'] = $result->display_domain_for_sale ?? '0';
+$_SESSION['s_display_domain_asking_price'] = $result->display_domain_asking_price ?? '0';
+$_SESSION['s_display_domain_min_offer'] = $result->display_domain_min_offer ?? '0';
+$_SESSION['s_display_domain_listed_on'] = $result->display_domain_listed_on ?? '0';
+// The offers log's columns (DomainMOD\DomainOffers) come with the 5.01.0 database update too, and are off until then
+$_SESSION['s_display_domain_offers'] = $result->display_domain_offers ?? '0';
+$_SESSION['s_display_domain_highest_offer'] = $result->display_domain_highest_offer ?? '0';
+$_SESSION['s_display_domain_latest_offer'] = $result->display_domain_latest_offer ?? '0';
+// Renew or Drop's Renewal Decision column (DomainMOD\RenewalDecision) comes with its database update, and is off until then
+$_SESSION['s_display_domain_renewal_decision'] = $result->display_domain_renewal_decision ?? '0';
 $_SESSION['s_display_domain_registrar'] = $result->display_domain_registrar;
 $_SESSION['s_display_domain_account'] = $result->display_domain_account;
 $_SESSION['s_display_domain_expiry_date'] = $result->display_domain_expiry_date;
@@ -225,6 +242,8 @@ $_SESSION['s_display_ssl_type'] = $result->display_ssl_type;
 $_SESSION['s_display_ssl_ip'] = $result->display_ssl_ip;
 $_SESSION['s_display_ssl_category'] = $result->display_ssl_category;
 $_SESSION['s_display_ssl_expiry_date'] = $result->display_ssl_expiry_date;
+// The Order Expiry column (DomainMOD\SslOrderDate) comes with the 5.01.0 database update, and is off until then
+$_SESSION['s_display_ssl_order_expiry_date'] = $result->display_ssl_order_expiry_date ?? '0';
 $_SESSION['s_display_ssl_fee'] = $result->display_ssl_fee;
 $_SESSION['s_display_hosting_owner'] = $result->display_hosting_owner ?? '1';
 $_SESSION['s_display_hosting_provider'] = $result->display_hosting_provider ?? '0';
@@ -350,9 +369,22 @@ if ($_SESSION['s_version_error'] != '1') {
  * while s_running_login_checks is set. System::authCheck() keeps every other page closed until they're done.
  */
 $two_factor = new DomainMOD\TwoFactor();
+// The pair row a finished password sign-in writes after the response (see below), or null
+$pair_write = null;
 if ($two_factor->isAvailableNow() && !DomainMOD\Sso::isSsoSession($_SESSION)) {
 
     $sign_in_steps = $two_factor->pendingSteps($two_factor->getState($_SESSION['s_user_id']));
+
+    /*
+     * A password sign-in that has no steps left finishes here, once: its account and this request's address get a pair
+     * row (see DomainMOD\SignInLimit::writePair()), so the account gets past a lock on that address. The marker is taken
+     * out of the session now, and the row is written after the response.
+     */
+    if ($sign_in_steps === array() && !empty($_SESSION['s_sign_in_pair_pending'])) {
+        $pair_write = array('user_id' => (int) $_SESSION['s_user_id'], 'ip' => DomainMOD\SignInLog::clientIp(),
+            'generation' => (string) ($_SESSION['s_sign_in_generation'] ?? ''));
+        unset($_SESSION['s_sign_in_pair_pending']);
+    }
 
     /*
      * A password session with nothing left to do proves the account's password sign-in (users.password_proven, see
@@ -422,11 +454,24 @@ if (isset($_SESSION['s_user_redirect'])) {
     unset($_SESSION['s_user_redirect']);
 
     header('Location: ' . $temp_redirect);
-    exit;
 
 } else {
 
     header('Location: dashboard/');
-    exit;
 
 }
+
+/*
+ * The pair row, after the response. The browser opens the next page at once, so the restore lock (shared, or exclusive
+ * after an upgrade) is let go of first, then taken again through the lock file only, and the row is written only when
+ * that's held with no restore flag and the generation the session signed in under is still the current one (a restore
+ * in between could give the id to another account).
+ */
+if ($pair_write !== null) {
+    domainmod_restore_unlock();
+    DomainMOD\System::finishResponse();
+    if (domainmod_restore_relock_file_only() && DomainMOD\SignInLog::generationUnchanged($pair_write['generation'])) {
+        DomainMOD\SignInLimit::writePair($pdo, $pair_write['user_id'], $pair_write['ip']);
+    }
+}
+exit;

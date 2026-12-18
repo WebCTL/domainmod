@@ -24,7 +24,6 @@ namespace DomainMOD;
 class DomainAdd
 {
     public $assets;
-    public $conversion;
     public $deeb;
     public $domain;
     public $log;
@@ -38,7 +37,6 @@ class DomainAdd
     public function __construct()
     {
         $this->assets = new Assets();
-        $this->conversion = new Conversion();
         $this->deeb = Database::getInstance();
         $this->domain = new Domain();
         $this->log = new Log('class.domainadd');
@@ -326,21 +324,10 @@ class DomainAdd
         list($fee_id, $total_cost) = FeeAssign::itemFee($this->deeb->cnxx, 'domain',
             array('registrar_id' => (int) $registrar_id, 'tld' => (string) $tld), 0, (int) $privacy);
 
-        // Check to see if the currency conversion already exists
-        $result = $this->conversion->checkForConvRate($user_id, $fee_currency);
-
-        if ($result == false) {
-
-            // If the currency conversion doesn't exist, create it
-            $void = $this->assets->createCurrencyConversion($fee_currency, $user_id);
-
-        }
-
-        $void = $this->domain->addDomain($registrar_account_owner_id, $registrar_id, $account_id, $domain, $tld,
+        // The new domain's id, so the CSV Importer can add the row's own listings and ledger rows to it (see Csv::parse())
+        return (int) $this->domain->addDomain($registrar_account_owner_id, $registrar_id, $account_id, $domain, $tld,
             $expiry, $cat_id, $dns_id, $domain_ip_id, $fee_id, $total_cost, $function, $domain_notes,
             $auto_renewal, $privacy, $creation_type_id, $user_id, $status);
-
-        return true;
 
     }
 

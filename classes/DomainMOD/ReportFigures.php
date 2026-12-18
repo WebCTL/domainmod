@@ -27,8 +27,8 @@ namespace DomainMOD;
  * worked out in one place from the same rows and rules the reports use, so a figure always matches the report it
  * opens: what's at risk (At-Risk Domains, SSL Certificates, and Hosting Services), the fees that are missing (the fees
  * reports' Missing Fees sections), what renews in the next 30 days (the Upcoming Renewals reports' 30-day tiles), what
- * the cost reports add up to (their totals), and TLD Price Comparison's and SSL Price Comparison's potential yearly
- * savings. Each reader is run at most once per
+ * the cost reports add up to (their totals), TLD Price Comparison's and SSL Price Comparison's potential yearly
+ * savings, and this year's profit or loss (Profit and Loss's By Year). Each reader is run at most once per
  * page, and a report can hand over the renewal rows it has already read, so the figures add few database reads.
  */
 class ReportFigures
@@ -137,7 +137,8 @@ class ReportFigures
      * them (the Upcoming Renewals tile's 30 days are the same window). Rows a page handed over (see useRows()) are used
      * as they are. Otherwise the domains and SSL certificates come one at a time from a fresh read each time (see
      * Reporting::eachRow(), so nothing may query the database while they're read), and the hosting services, which are
-     * few, are read once and kept.
+     * few, are read once and kept. The SSL certificates come in renewal date order, as SSL Renewals reads them, so their
+     * Upcoming Renewals cost adds up in the same order as the report's tile.
      */
     protected function rows($type)
     {
@@ -147,7 +148,7 @@ class ReportFigures
         if ($type === 'domains') {
             return $this->reporting->renewalDomainsWithStatusEach($this->time->userTodayPlusDays($days + 1, $today));
         } elseif ($type === 'ssl') {
-            return $this->reporting->renewalCertsEach($this->time->userTodayPlusDays($days + 1, $today));
+            return $this->reporting->renewalCertsEach($this->time->userTodayPlusDays($days + 1, $today), 'renewal_date');
         }
         return $this->rows[$type] = (new HostingReport($this->pdo, $this->user_id))->services(Hosting::addDays($today, $days));
     }
@@ -236,7 +237,8 @@ class ReportFigures
                     if ($this->reporting->atRiskDomains(array($row), $today, $end)) {
                         $tally['at_risk']++;
                         $add_reasons(Reporting::atRiskDomainReasons($row, $today, $soon_end));
-                    } elseif ($row->expiry_date >= $today && $row->expiry_date <= $end) {
+                    } elseif ($row->expiry_date >= $today && $row->expiry_date <= $end && !Reporting::isDropping($row)) {
+                        // A domain marked to drop (Renew or Drop) isn't renewing, so it isn't counted
                         $tally['normal']++;
                     }
                 } else {
@@ -247,7 +249,7 @@ class ReportFigures
                 }
                 // The tile's totals, added up row by row in the same order as windowTotals() adds them (a row outside
                 // the window, or without a cost, adds nothing to the cost)
-                $window = self::windowTotals(array($row), $today, $upcoming_ends)[self::UPCOMING_DAYS];
+                $window = self::windowTotals(array($row), $today, $upcoming_ends, $type === 'ssl' ? 'renewal_date' : 'expiry_date')[self::UPCOMING_DAYS];
                 $tally['upcoming']['count'] += $window['count'];
                 $tally['upcoming']['cost'] += $window['cost'];
                 $tally['upcoming']['missing'] += $window['missing'];
@@ -275,22 +277,24 @@ class ReportFigures
     /*
      * Each type's Upcoming Renewals tile for the next UPCOMING_DAYS days: how many renew from today through then
      * ('count'), the cost of those with a fee and a conversion rate ('cost', in the user's currency), and how many are
-     * missing either one ('missing'), as the report's own 30-day tile counts them
+     * missing either one ('missing'), as the report's own 30-day tile counts them. 'all' comes first, the types' figures
+     * added together, as the All Renewals report's 30-day tile adds them (see CombinedRenewalReport).
      */
     public function upcoming()
     {
-        $figures = array();
+        $figures = array('all' => array('count' => 0, 'cost' => 0.0, 'missing' => 0));
         foreach ($this->types() as $type) {
             if ($type === 'hosting') {
                 // Hosting's projected renewals, as Hosting Renewals lists them
                 $today = $this->today($type);
                 $end = Hosting::addDays($today, self::UPCOMING_DAYS);
-                $totals = HostingReport::windowTotals(HostingReport::renewalList($this->rows($type), $today, $end),
+                $totals = HostingReport::windowTotals(HostingReport::eachRenewal($this->rows($type), $today, $end),
                     $today, array(self::UPCOMING_DAYS));
                 $figures[$type] = $totals[self::UPCOMING_DAYS];
             } else {
                 $figures[$type] = $this->tally($type)['upcoming'];
             }
+            foreach (array('count', 'cost', 'missing') as $key) $figures['all'][$key] += $figures[$type][$key];
         }
         return $figures;
     }
@@ -300,17 +304,21 @@ class ReportFigures
      * window, keyed by its number of days with its last day as the value, the items renewing from $today through that
      * day ('count'), the cost of those with a fee and a rate ('cost'), and how many are missing either one ('missing').
      * An overdue item isn't in them. HostingReport::windowTotals() does the same for hosting's projected renewals.
+     * $date_field is the row's date: expiry_date, or renewal_date for renewalCerts() rows (see SslOrderDate).
      */
-    public static function windowTotals($rows, $today, array $ends)
+    public static function windowTotals($rows, $today, array $ends, $date_field = 'expiry_date')
     {
         $totals = array();
         foreach ($ends as $days => $end) {
             $totals[$days] = array('count' => 0, 'cost' => 0.0, 'missing' => 0);
             foreach ($rows as $row) {
-                if ($row->expiry_date < $today || $row->expiry_date > $end) continue;
+                // A row read without the field (an older row shape) falls back to its expiry date
+                $date = (string) ($row->{$date_field} ?? $row->expiry_date);
+                if ($date < $today || $date > $end) continue;
                 $totals[$days]['count']++;
                 if ($row->has_fee && $row->has_rate) {
-                    $totals[$days]['cost'] += (float) $row->converted_cost;
+                    // To the cent, as the row shows it, so a tile matches the list's rows
+                    $totals[$days]['cost'] += round((float) $row->converted_cost, 2);
                 } else {
                     $totals[$days]['missing']++;
                 }
@@ -368,6 +376,45 @@ class ReportFigures
         } catch (\Throwable $e) {
             return false;
         }
+    }
+
+    // How many domains are for sale, or null before the 5.01.0 database update (see DomainInvesting::forSaleCount())
+    public function forSaleCount()
+    {
+        return DomainInvesting::forSaleCount($this->pdo);
+    }
+
+    /*
+     * This calendar year's profit or loss in the user's currency, as Profit and Loss's By Year shows this year's net with
+     * its default settings (see ProfitLossReport::yearFigures()), with the report as 'report' (whose moneyText() shows
+     * the amount as the report does), or null before the ledger is there (the 5.01.0 database update). It uses the
+     * conversion rates already saved, as the other figures do, and reads the user's currency and the entries in one
+     * read-only snapshot, as the report does, so they always agree.
+     */
+    public function profitLossThisYear()
+    {
+        if (!DomainLedger::isAvailable($this->pdo)) return null;
+        $today = $this->today('user');
+        $pdo = $this->pdo;
+        $user_id = $this->user_id;
+        return ListQuery::readInSnapshot($pdo, function () use ($pdo, $user_id, $today) {
+            $viewer = ProfitLossReport::viewerCurrency($pdo, $user_id);
+            $report = new ProfitLossReport($pdo, $user_id, $viewer, $today, false);
+            return $report->yearFigures(substr($today, 0, 4)) + array('report' => $report);
+        });
+    }
+
+    /*
+     * How many live domains due in the next UPCOMING_DAYS days (overdue ones included) are still Undecided on Renew or
+     * Drop (see RenewOrDropReport::undecidedCount()), leaving out the ones with no expiry date set, which can't be decided
+     * yet, for its Reporting tile, or null before the database update adds the decision columns
+     */
+    public function undecidedRenewals()
+    {
+        if (!RenewalDecision::isAvailable($this->pdo)) return null;
+        $today = $this->today('user');
+        $report = new RenewOrDropReport($this->pdo, $this->user_id, $today);
+        return $report->undecidedCount($this->time->userTodayPlusDays(self::UPCOMING_DAYS, $today));
     }
 
     // TLD Price Comparison's or SSL Price Comparison's potential yearly saving from Reporting::tldSavings() or

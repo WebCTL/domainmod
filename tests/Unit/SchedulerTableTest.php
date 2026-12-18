@@ -22,6 +22,7 @@
 namespace DomainMOD\Tests\Unit;
 
 use DomainMOD\Scheduler;
+use DomainMOD\SslFind;
 use DomainMOD\Tests\Support\Instance;
 use DomainMOD\Time;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -136,7 +137,11 @@ class SchedulerTableTest extends TestCase
         $this->assertSame('data-label="Next Run"><div>Tomorrow <bdi dir="ltr">07:00</bdi></div>', $this->cell($html, 'Next Run'));
         // Run Now, small, as in the other compact tables, and the only button in the Actions cell
         $actions = $this->cell($html, 'Actions');
-        $this->assertStringContainsString('hx-get="run.php?id=3&amp;csrf_token=t0k3n" hx-target="#domainmod-task-3" hx-swap="outerHTML"', $actions);
+        // It posts the task's id with the session's token, since following a link never runs a task
+        $this->assertStringContainsString('<form method="post" action="run.php" class="d-inline" hx-post="run.php" hx-target="#domainmod-task-3" hx-swap="outerHTML" hx-sync="this:drop"', $actions);
+        $this->assertStringContainsString('<input type="hidden" name="csrf_token" value="t0k3n">', $actions);
+        $this->assertStringContainsString('<input type="hidden" class="form-control" name="id" value="3">', $actions);
+        $this->assertStringNotContainsString('hx-get', $actions);
         $this->assertStringContainsString('class="btn btn-sm btn-outline-secondary text-nowrap" data-domainmod-refocus', $actions);
         $this->assertStringNotContainsString('update.php', $actions);
         // No inline styles or scripts, for the CSP, and the old per-task note is gone
@@ -162,10 +167,10 @@ class SchedulerTableTest extends TestCase
         $this->assertStringContainsString('aria-labelledby="domainmod-task-3-name" data-domainmod-task-switch>', $off);
         $this->assertStringContainsString('data-domainmod-switch-save>Enable</button>', $off);
 
-        // update.php still reads the same request, a=e or a=d with the task's id, from the form or a link
+        // update.php still reads the same request, a=e or a=d with the task's id, posted by the form (never a link)
         $update = $this->source('admin/scheduler/update.php');
-        $this->assertStringContainsString("\$a = \$_REQUEST['a'] ?? '';", $update);
-        $this->assertStringContainsString("\$id = (int) (\$_REQUEST['id'] ?? 0);", $update);
+        $this->assertStringContainsString("\$a = \$_POST['a'] ?? '';", $update);
+        $this->assertStringContainsString("\$id = (int) (\$_POST['id'] ?? 0);", $update);
     }
 
     // A task that can't run yet keeps its switch off and greyed out while it's off, with nothing to send
@@ -257,6 +262,31 @@ class SchedulerTableTest extends TestCase
         $this->assertLessThan(strpos($html, 'id="domainmod-task-3-name"'), strpos($html, 'data-domainmod-focus'));
     }
 
+    // Find Missing SSL Certificates' row says, escaped, that cron.php's last run had too short a time limit while
+    // cron.php's flag is set, with a domain's figure, and the row Run Now sends back with its own time limit message
+    // leaves it out
+    public function testTheTimeLimitNoteFollowsCronsFlag()
+    {
+        define('DIR_TEMP', sys_get_temp_dir() . '/domainmod-scheduler-table-test-' . bin2hex(random_bytes(4)));
+        mkdir(DIR_TEMP, 0700, true);
+        $note = htmlspecialchars("PHP's time limit (max_execution_time) was too short for this task's last run from cron.php. It runs reliably with a limit of at least 54 seconds, or when cron.php runs from the command line, where PHP has no time limit by default.",
+            ENT_QUOTES, 'UTF-8');
+        $find = array('slug' => 'ssl-find', 'name' => 'Find Missing SSL Certificates');
+        try {
+            $this->assertStringNotContainsString('max_execution_time', $this->row($find));
+            SslFind::noteTimeLimit(true);
+            $this->assertStringContainsString('<p class="text-body-secondary small mb-0">' . $note . '</p>', $this->row($find));
+            // only on its own row
+            $this->assertStringNotContainsString('max_execution_time', $this->row());
+            SslFind::$run_now_too_short = true;
+            $this->assertStringNotContainsString('max_execution_time', $this->row($find));
+        } finally {
+            SslFind::$run_now_too_short = false;
+            SslFind::noteTimeLimit(false);
+            @rmdir(DIR_TEMP);
+        }
+    }
+
     // On phones a row header with a data-label stacks like the cells
     public function testRowHeadersStackOnPhones()
     {
@@ -276,13 +306,28 @@ class SchedulerTableTest extends TestCase
     }
 
     // From 576px up, the rows have more room above and below, every cell starts at the top, and every column but the
-    // task's (the first) stays on one line
+    // task's (the first) stays on one line, apart from a task's last result
     public function testTheRowsHaveRoom()
     {
         $css = $this->source('css/base.css');
         $this->assertStringContainsString(".domainmod-scheduler-table > :is(thead, tbody) > tr > :is(th, td):not(:first-child) {\n        width: 1%;\n        white-space: nowrap;", $css);
         $this->assertStringContainsString(".domainmod-scheduler-table > :is(thead, tbody) > tr > :is(th, td) {\n        padding-inline: .75rem;\n    }", $css);
         $this->assertStringContainsString(".domainmod-scheduler-table > tbody > tr > :is(th, td) {\n        padding-block: .5rem;\n        vertical-align: top;\n    }", $css);
+        // A task's last result wraps, capped at 16rem and less in a narrower box (the table's box is its container),
+        // with the cap never under 5.5rem, and a time in it kept on one line. Only from 576px up, since the cells
+        // already wrap when the rows stack on phones.
+        $rules = array(
+            ".table-responsive:has(> .domainmod-scheduler-table) {\n        container-type: inline-size;\n    }",
+            ".domainmod-scheduler-table .domainmod-task-result {\n        inline-size: max-content;\n        min-inline-size: 100%;\n        max-inline-size: 16rem;\n        max-inline-size: clamp(5.5rem, 100cqi - 38rem, 16rem);\n        white-space: normal;\n        overflow-wrap: anywhere;\n    }",
+            ".domainmod-scheduler-table .domainmod-task-result bdi {\n        white-space: nowrap;\n    }",
+        );
+        $media = strpos($css, "@media (min-width: 576px) {\n    .domainmod-scheduler-table > :is(thead, tbody) > tr > :is(th, td):not(:first-child) {");
+        $this->assertNotFalse($media);
+        foreach ($rules as $rule) {
+            $this->assertSame(1, substr_count($css, $rule), $rule);
+            $this->assertGreaterThan($media, strpos($css, $rule));
+            $this->assertLessThan(strpos($css, "\n}\n", $media), strpos($css, $rule));
+        }
     }
 
     // The menus' script: it hides Change Time, saves a changed menu by submitting its form, and finds the menus as

@@ -35,6 +35,8 @@
  * - moves back to the last page when a page has emptied (rows deleted while the table was open),
  * - keeps the search box's search in the Export and Raw List links, so they hold the rows the table shows,
  * - gives a cut-short cell its full text as a tooltip, for a list whose styles cut long values short (cellTitles),
+ * - for a list with no search (config.noSearch, such as the Sign-In Log, whose rows must never be searched by text in
+ *   an address), turns off the search box, leaves the search out of every request, and never adds dt_search to a link,
  * - shows one message above the table when a request fails: the session has ended (with a sign-in link), Display
  *   Settings changed in another tab (with a reload link to the list's whole state, config.reloadUrl), a custom field
  *   in the filters was changed or deleted (with a reload link to the state without the custom field filters,
@@ -124,7 +126,8 @@ function domainmodServerList(selector) {
     // DataTables wants the count the search leaves first, then the total. A list that gives only the total (the Domains
     // and SSL Certificates lists) starts with no search, where the two are the same.
     var filtered = typeof config.filtered === 'number' ? config.filtered : config.total;
-    var first_search = typeof config.search === 'string' ? config.search : '';
+    var no_search = config.noSearch === true;
+    var first_search = !no_search && typeof config.search === 'string' ? config.search : '';
 
     var api = domainmodTable(selector, {
         "serverSide": true,
@@ -139,13 +142,15 @@ function domainmodServerList(selector) {
             url: config.url,
             data: function (data) {
                 delete data.columns;
+                // DataTables builds search whatever its searching option says, so a list with no search drops it here
+                if (no_search) delete data.search;
             }
         },
         "searchDelay": 400,
         "paging": true,
         "lengthChange": true,
         "lengthMenu": config.sizes,
-        "searching": true,
+        "searching": !no_search,
         "info": true,
         "autoWidth": true,
         "bAutoWidth": false,
@@ -308,7 +313,7 @@ function domainmodServerList(selector) {
      * doesn't draw, so the links keep the search of the rows still showing. Only these two links change, so the chips,
      * Clear all, and the page's own address (and bookmarks of it) never carry it.
      */
-    var search_links = Object.keys(config.searchLinks || {}).map(function (id) {
+    var search_links = Object.keys(no_search ? {} : (config.searchLinks || {})).map(function (id) {
         return {link: document.getElementById(id), extra: config.searchLinks[id] || {}};
     }).filter(function (item) {
         return item.link !== null;
@@ -374,6 +379,12 @@ function domainmodServerList(selector) {
         } else if (status === 409 && answer && answer.reload && answer.reason === 'filter') {
             showMessage('reload', messages.filterReload || messages.reload, messages.reloadLink,
                 config.filterReloadUrl || window.location.href);
+        } else if (status === 409 && answer && answer.reload && answer.reason === 'health'
+            && typeof answer.error === 'string' && answer.error !== '') {
+            // The Domains list's health signature changed (see DomainMOD\DomainHealth::signature()): the endpoint's own
+            // message says so, and Reload draws the list again with the filters as they are (the list's whole state, since
+            // filters applied with the Filters panel's form aren't in the page's address)
+            showMessage('reload', answer.error, messages.reloadLink, config.reloadUrl || window.location.href);
         } else if (status === 409 && answer && answer.reload) {
             showMessage('reload', messages.reload, messages.reloadLink, config.reloadUrl || window.location.href);
         } else if (status === 503 && answer && typeof answer.error === 'string' && answer.error !== '') {

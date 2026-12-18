@@ -1656,16 +1656,43 @@ table.dataTable.domainmod-table-start > :is(thead, tfoot) > tr > :is(th, td):not
         content: attr(data-label);
         font-weight: 600;
     }
+    /* A badge on its own in a cell (such as the Renewal Calendar's Reissue) keeps its own width, instead of being
+       stretched across the value's column */
+    .domainmod-stack-table > tbody > tr > td > .badge {
+        justify-self: start;
+        align-self: start;
+    }
 }
 
 /* The Task Scheduler's table (admin/scheduler/index.php), from 576px up: the task names and their descriptions take
-   the room that's left, and the other columns stay on one line, the run time menu included, after "Daily at"
-   (Bootstrap's flex-wrap is !important, so this is too). The cells have more room than table-sm gives, with the
-   headings spaced the same, and every cell starts at the top, so the switch, the menu, and Run Now line up with the
-   task's name. */
+   the room that's left, and the other columns stay on one line (apart from a task's last result, below), the run
+   time menu included, after "Daily at" (Bootstrap's flex-wrap is !important, so this is too). The cells have more room
+   than table-sm gives, with the headings spaced the same, and every cell starts at the top, so the switch, the menu,
+   and Run Now line up with the task's name. */
 @media (min-width: 576px) {
     .domainmod-scheduler-table > :is(thead, tbody) > tr > :is(th, td):not(:first-child) {
         width: 1%;
+        white-space: nowrap;
+    }
+    /* A task's last result under its time (Scheduler::resultLine()), such as a failed run's error, wraps, so a long
+       error can't push the table out of its box. It's at most 16rem wide (the first max-inline-size, for browsers
+       without container units), less in a narrower box (the table's box is its container), leaving the task names
+       about 10rem beside the other columns. In a box too narrow for that, the cap stops at 5.5rem, room for a date and
+       time such as 2026-12-03 07:00, and the result fills its column, wrapping within it. A short one, such as "Done",
+       keeps the column as it was. */
+    .table-responsive:has(> .domainmod-scheduler-table) {
+        container-type: inline-size;
+    }
+    .domainmod-scheduler-table .domainmod-task-result {
+        inline-size: max-content;
+        min-inline-size: 100%;
+        max-inline-size: 16rem;
+        max-inline-size: clamp(5.5rem, 100cqi - 38rem, 16rem);
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    /* A time in it (the last successful run's, in a <bdi>) stays on one line, so a date isn't split at a dash */
+    .domainmod-scheduler-table .domainmod-task-result bdi {
         white-space: nowrap;
     }
     .domainmod-scheduler-table > :is(thead, tbody) > tr > :is(th, td) {
@@ -1831,6 +1858,11 @@ table.dataTable.domainmod-table-start > :is(thead, tfoot) > tr > :is(th, td):not
     text-align: start;
     font-weight: inherit;
 }
+/* Renew or Drop's Renew and Drop buttons (js/renew-or-drop.js) share a minimum width of 5.5rem, so the pair lines up
+   from row to row. A longer translated label makes its button wider. */
+.domainmod-decision-toggle .btn {
+    min-width: 5.5rem;
+}
 
 /* On paper (printing, or saving as a PDF) nothing scrolls, so the box lets the table fit the page instead: every value
    may wrap, and the first column is no longer pinned */
@@ -1929,6 +1961,43 @@ table.dataTable.domainmod-table-start > :is(thead, tfoot) > tr > :is(th, td):not
         grid-template-columns: max-content minmax(0, 1fr);
         column-gap: 1.5rem;
     }
+}
+
+/* Edit Domain's Health section (DomainHealth::editCard()), a fact list with a third column: each check's name, its
+   state, then its sentence, so every sentence starts at the same place. Each name starts a new row, since Overall has no
+   sentence, and a check that's turned off has only its sentence, across the state and sentence columns. On phones the
+   state sits just above its sentence (when it has one), under the name. */
+.domainmod-health-facts > dt {
+    grid-column-start: 1;
+}
+.domainmod-health-facts > dd.domainmod-health-state:has(+ dd) {
+    margin-bottom: .125rem;
+}
+@media (min-width: 576px) {
+    .domainmod-facts.domainmod-health-facts {
+        /* The state column stops at 10rem, so a long translated state wraps instead of squeezing the sentences */
+        grid-template-columns: max-content fit-content(10rem) minmax(0, 1fr);
+    }
+    .domainmod-health-facts > dd.domainmod-health-state:has(+ dd) {
+        margin-bottom: .5rem;
+    }
+    .domainmod-health-facts > dd.domainmod-health-off {
+        grid-column: 2 / -1;
+    }
+}
+
+/* The For Sale section's fields while its switch is off (DomainInvesting::editFields(), js/for-sale-section.js): the
+   boxes are greyed, as a field that isn't in use, but the labels and help text keep their full contrast, since the
+   fields can still be filled in and are saved */
+.domainmod-for-sale-off .form-control,
+.domainmod-for-sale-off .form-select {
+    background-color: var(--bs-secondary-bg);
+}
+
+/* Edit Domain's Redirect result (RedirectCheck::resultPart()): a saved address or a found one can be up to 2,048
+   characters with no break in it, so it wraps anywhere instead of running past the card's edge on a phone */
+#domainmod-redirect-result {
+    overflow-wrap: anywhere;
 }
 
 /* The Data Warehouse's DNS records (DwDisplay::recordList()), one record per line: long names and values (such as TXT
@@ -2342,6 +2411,25 @@ main > a:not([class]) {
     --bs-btn-hover-border-color: #565e64;
     --bs-btn-active-bg: #565e64;
     --bs-btn-active-border-color: #565e64;
+}
+/* Light mode: the outline success and danger buttons in Bootstrap's next shades down, since its green (#198754) and red
+   (#dc3545) text fall just short of 4.5:1 on a list's striped rows (WCAG 1.4.3). Hovered or pressed, they fill with
+   the same darker shade, with white text. */
+[data-bs-theme="light"] .btn-outline-success {
+    --bs-btn-color: #146c43;
+    --bs-btn-border-color: #146c43;
+    --bs-btn-hover-bg: #146c43;
+    --bs-btn-hover-border-color: #146c43;
+    --bs-btn-active-bg: #146c43;
+    --bs-btn-active-border-color: #146c43;
+}
+[data-bs-theme="light"] .btn-outline-danger {
+    --bs-btn-color: #b02a37;
+    --bs-btn-border-color: #b02a37;
+    --bs-btn-hover-bg: #b02a37;
+    --bs-btn-hover-border-color: #b02a37;
+    --bs-btn-active-bg: #b02a37;
+    --bs-btn-active-border-color: #b02a37;
 }
 
 /* The main content area (header.inc.php) can take focus: AdminLTE lets it scroll, so Chromium makes it focusable, and

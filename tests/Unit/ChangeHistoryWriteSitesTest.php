@@ -43,6 +43,14 @@ class ChangeHistoryWriteSitesTest extends TestCase
         'assets/add/registrar-fee.php', 'assets/add/ssl-provider-fee.php', 'assets/edit/registrar-account.php',
         'assets/edit/registrar-fee.php', 'assets/edit/registrar.php', 'assets/edit/ssl-provider-account.php',
         'assets/edit/ssl-provider-fee.php', 'assets/edit/ssl-provider.php', 'assets/edit/ssl-type.php',
+        // The Domains for Sale page's text and language (5.01.0), captured and compared as settings
+        'domains/for-sale.php',
+        // Profit and Loss (5.01.0): the entry page's closing date, and DomainLedger's status_revision raise and imported
+        // closing dates, each inside its caller's recorded action (status_revision itself isn't a recorded field)
+        'domains/ledger.php', 'classes/DomainMOD/DomainLedger.php',
+        // Renew or Drop (5.01.0): a domain's renewal decision, and its Mark as Expired through Domain::writeExpired(), each
+        // captured and compared inside the page's own recorded action
+        'domains/renew-or-drop.php',
         'assets/zero-out-domain-fees.php', 'assets/zero-out-ssl-fees.php', 'bulk/cf/step-two/index.php',
         'bulk/main/index.php', 'classes/DomainMOD/CustomFieldSchema.php', 'classes/DomainMOD/Domain.php',
         'classes/DomainMOD/DomainQueue.php', 'classes/DomainMOD/DomainRefresh.php', 'classes/DomainMOD/Maintenance.php',
@@ -94,6 +102,10 @@ class ChangeHistoryWriteSitesTest extends TestCase
         'classes/DomainMOD/DwClean.php' => 'the Data Warehouse tables',
         'classes/DomainMOD/HostingLinkImport.php' => "the 4.27.0 database update's import of the old hosting links, before the history starts",
         'classes/DomainMOD/Segment.php' => 'the segment tables',
+        // From 5.01.0, the notifications' own tables, and settings' notify_* bookkeeping columns (in NEVER)
+        'classes/DomainMOD/Notify.php' => "the notification tables and the settings' notify_* bookkeeping (in NEVER)",
+        // From 5.01.0, For Sale publishing's own runtime table, and its task's scheduler row added back by a restore's cleanup
+        'classes/DomainMOD/ForSalePublish.php' => "for_sale_publish, and the Publish the For Sale Page task's row after a restore",
         // From 5.0.0, the audit trail's bookkeeping in files with no recorded writes (their UPDATE statements are checked
         // against NEVER in testBookkeepingWritesOnlyNeverColumns())
         'index.php' => "the password rehash at sign-in (users.password, in NEVER)",
@@ -139,11 +151,17 @@ class ChangeHistoryWriteSitesTest extends TestCase
             'lowercaseTlds' => 'recorded',
             'updateTlds' => array('classes/DomainMOD/Maintenance.php', 'bulk/main/index.php'),
             'updateDomainFees' => 'bookkeeping', 'updateDomainFee' => 'bookkeeping', 'updateSslFees' => 'bookkeeping',
-            'updateHostingFees' => 'recorded', 'deleteUnusedFees' => 'recorded', 'zeroInvalidIpIds' => 'recorded',
+            'updateHostingFees' => 'recorded', 'zeroInvalidIpIds' => 'recorded',
             'normalizeIdnData' => 'update', 'changeIdnCollations' => 'update', 'finishIdnUpgrade' => 'update', 'normalizeIdnTable' => 'update',
             'normalizeIdnFees' => 'update', 'normalizeIdnSegments' => 'update'),
         'classes/DomainMOD/Scheduler.php' => array('isRunning' => 'bookkeeping', 'isFinished' => 'bookkeeping',
-            'updateTime' => 'bookkeeping', 'recordCronRun' => 'bookkeeping', 'changeAll' => 'recorded'),
+            'updateTime' => 'bookkeeping', 'recordCronRun' => 'bookkeeping', 'changeAll' => 'recorded',
+            'startAttempt' => 'bookkeeping', 'recoverInterrupted' => 'bookkeeping', 'finishTask' => 'bookkeeping'),
+        // The Task Scheduler's runner: a result write that failed is left for recovery, with its attempt marked as one
+        // that wasn't cut off (task bookkeeping, in NEVER)
+        'classes/DomainMOD/TaskRunner.php' => array('record' => 'bookkeeping'),
+        // The expiry email's day record (user_settings.expiration_email_day, in NEVER)
+        'classes/DomainMOD/Email.php' => array('recordDay' => 'bookkeeping'),
         'classes/DomainMOD/System.php' => array('checkLatestVersion' => 'bookkeeping'),
         // Display Settings records both inside its action, and the header's toggles are left out (Greg's choice 2)
         'classes/DomainMOD/User.php' => array(
@@ -152,6 +170,8 @@ class ChangeHistoryWriteSitesTest extends TestCase
         'classes/DomainMOD/TwoFactor.php' => array('recordFailureIn' => 'bookkeeping', 'useCode' => 'bookkeeping',
             'saveSecret' => 'recorded', 'regenerateCodesIn' => 'recorded', 'setRequired' => 'recorded',
             'confirmCodes' => 'bookkeeping', 'newStampsForEveryone' => 'bookkeeping',
+            // An administrator's Unlock, which records its sign_in_unlocked event
+            'adminUnlock' => 'recorded',
             // An administrator's MFA reset (adminReset(), which records its event) and the Security page's turn-off
             'clearIn' => array('classes/DomainMOD/TwoFactor.php', 'settings/security/index.php')),
         'classes/DomainMOD/Login.php' => array('setLastLogin' => 'bookkeeping'),
@@ -168,6 +188,9 @@ class ChangeHistoryWriteSitesTest extends TestCase
             'seedProvider' => array('classes/DomainMOD/RestoreRecovery.php', 'install/go.php', '_includes/updates/4.24.02-current.inc.php')),
         // The sign-in's writes: a user created or linked and roles set from groups are recorded (source sso, or account
         // for a confirmed link), and the link write's flags (sso_ever_linked and ever_signed_in) are bookkeeping
+        // A domain's redirect_revision (5.01.0), raised by Edit Domain's Save and the Bulk Updater's status actions (through
+        // bumpForStatus()), inside their recorded actions (the revision itself isn't a recorded field)
+        'classes/DomainMOD/RedirectCheck.php' => array('bumpRevision' => array('domains/edit.php', 'classes/DomainMOD/RedirectCheck.php')),
         'classes/DomainMOD/SsoIdentity.php' => array('signIn' => 'recorded', 'confirm' => 'recorded', 'createUser' => 'recorded',
             'applyRole' => 'recorded', 'writeLink' => 'bookkeeping'));
 
@@ -412,17 +435,22 @@ class ChangeHistoryWriteSitesTest extends TestCase
             $this->assertDoesNotMatchRegularExpression('/hosting \w+ (was|were|are) kept without a domain/', $source, $path);
             $this->assertDoesNotMatchRegularExpression('/(UPDATE|update)\s+`?hosting_services\b/', $source, $path);
         }
-        // Neither delete takes the hosting lock
+        // Neither delete takes the hosting lock. The edit page's delete is its Danger Zone branch, which comes before the
+        // save (whose Hosting::lock() comes after it) and ends with its own redirect back to the page
         $edit = file_get_contents($root . '/domains/edit.php');
-        $delete = substr($edit, strpos($edit, "\$history_op->deleting('domain', array(\$did));") - 3000, 6000);
-        $this->assertStringNotContainsString('Hosting::lock(', $delete);
+        $branch_start = strpos($edit, 'if ($del === 1) {');
+        $this->assertNotFalse($branch_start);
+        $branch_end = strpos($edit, "    header('Location: ' . \$edit_page);\n    exit;\n\n}\n", $branch_start);
+        $this->assertNotFalse($branch_end);
+        $delete_branch = substr($edit, $branch_start, $branch_end - $branch_start);
+        $this->assertStringContainsString("\$history_op->deleting('domain', array(\$did));", $delete_branch);
+        $this->assertStringNotContainsString('Hosting::lock(', $delete_branch);
         $bulk = file_get_contents($root . '/bulk/main/index.php');
         $this->assertDoesNotMatchRegularExpression('/\$action == "DD"[^\n]*Hosting::lock\(/', $bulk);
         $dd = strpos($bulk, '} elseif ($action == "DD") {');
         $this->assertNotFalse($dd);
         $this->assertStringNotContainsString('Hosting::', substr($bulk, $dd, strpos($bulk, '} elseif ($action ==', $dd + 10) - $dd));
-        $delete_branch = substr($edit, strpos($edit, 'if ($del === 1) {'));
-        $this->assertStringNotContainsString('Hosting::', substr($delete_branch, 0, strpos($delete_branch, "/doctype.inc.php'")));
+        $this->assertStringNotContainsString('Hosting::', $delete_branch);
     }
 
     /*
@@ -435,7 +463,7 @@ class ChangeHistoryWriteSitesTest extends TestCase
     {
         return array(
             'domain add' => array('domains/add.php', "if (\$_SERVER['REQUEST_METHOD'] == 'POST') {", '} else {' . "\n\n" . '        if ($new_domain === \'\')'),
-            'domain edit save' => array('domains/edit.php', "if (\$_SERVER['REQUEST_METHOD'] == 'POST') {\n\n    \$system->readOnlyCheck", 'if ($del === 1) {'),
+            'domain edit save' => array('domains/edit.php', "if (\$_SERVER['REQUEST_METHOD'] == 'POST') {\n\n    \$system->readOnlyCheck", "/doctype.inc.php'"),
             'bulk add domains' => array('bulk/main/index.php', '} elseif ($action == "AD") {', '} elseif ($action == "FR") {'),
             'bulk hosting services' => array('bulk/main/index.php', '                } elseif (in_array($action, $bulk_service_actions, true)) {', '} elseif ($action == "DD") {'),
             'queue fix and import' => array('queue/edit/index.php', "if (\$edited_creation_type_id && \$queue_row && \$_SERVER['REQUEST_METHOD'] == 'POST') {", '} elseif ($queue_row) {'));
@@ -477,7 +505,8 @@ class ChangeHistoryWriteSitesTest extends TestCase
         $this->assertStringContainsString('            if ($new_service_ids) {' . "\n" . '                if (!DomainMOD\Hosting::lock($pdo, DomainMOD\Hosting::PAGE_WAIT)) {',
             file_get_contents($root . '/queue/edit/index.php'));
         $edit = file_get_contents($root . '/domains/edit.php');
-        $this->assertStringContainsString('            if ($services_change) {' . "\n" . '                if (!DomainMOD\Hosting::lock($pdo, DomainMOD\Hosting::PAGE_WAIT)) {', $edit);
+        // (inside the Save's retry loop, see EditDomainSaveRetryTest)
+        $this->assertStringContainsString('                if ($services_change) {' . "\n" . '                    if (!DomainMOD\Hosting::lock($pdo, DomainMOD\Hosting::PAGE_WAIT)) {', $edit);
         // The domain is locked and captured before its link rows, which are read with a locking read before the check
         $capture = strpos($edit, "\$history_before = \$history_op->capture('domain', array(\$did));");
         $this->assertLessThan(strpos($edit, '$domain_links->lockedForDomains(array($did))'), $capture);

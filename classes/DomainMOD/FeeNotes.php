@@ -25,9 +25,9 @@ namespace DomainMOD;
  * The lines that say how many items a total leaves out because they can't be costed (Greg's choices, 2026-11-27): under
  * the Domains, SSL Certificates, and Hosting Services lists' totals, and under the cost reports. An item with no fee
  * ("1 domain has no fee and isn't in the total.") links to its fees report's Missing Fees section, and one whose fee's
- * currency has no conversion rate links to Update Conversion Rates, or for read-only users, who can't run it, says when
- * DomainMOD tries again. A fee whose currency no longer exists counts as having no rate, but no rate update can fix it,
- * so a line about those says to edit the fee. Each method returns HTML, escaped here.
+ * currency has no conversion rate points to Update Conversion Rates on the Maintenance page, or for read-only users,
+ * who can't run it, says when DomainMOD tries again. A fee whose currency no longer exists counts as having no rate,
+ * but no rate update can fix it, so a line about those says to edit the fee. Each method returns HTML, escaped here.
  */
 class FeeNotes
 {
@@ -50,11 +50,25 @@ class FeeNotes
 
     /*
      * The sentence for a type's items with no fee under a list's total, such as "3 domains have no fee and aren't in the
-     * total.", plain text
+     * total.", plain text. With $filtered (a filter or keyword is on), it says the count covers only the results shown,
+     * such as "3 domains in these results have no fee and aren't in the total.", since the Missing Fees section it links
+     * to lists the missing fees of every item, not only those results.
      */
-    public static function listNoFeeText($type, $count)
+    public static function listNoFeeText($type, $count, $filtered = false)
     {
         $number = number_format((int) $count);
+        if ($filtered) {
+            if ($type === 'ssl') {
+                return sprintf(ngettext("%s SSL certificate in these results has no fee and isn't in the total.",
+                    "%s SSL certificates in these results have no fee and aren't in the total.", (int) $count), $number);
+            }
+            if ($type === 'hosting') {
+                return sprintf(ngettext("%s hosting service in these results has no fee and isn't in the total.",
+                    "%s hosting services in these results have no fee and aren't in the total.", (int) $count), $number);
+            }
+            return sprintf(ngettext("%s domain in these results has no fee and isn't in the total.",
+                "%s domains in these results have no fee and aren't in the total.", (int) $count), $number);
+        }
         if ($type === 'ssl') {
             return sprintf(ngettext("%s SSL certificate has no fee and isn't in the total.",
                 "%s SSL certificates have no fee and aren't in the total.", (int) $count), $number);
@@ -67,10 +81,26 @@ class FeeNotes
             (int) $count), $number);
     }
 
-    // The sentence for a type's items with a fee but no conversion rate under a list's total, plain text
-    public static function listNoRateText($type, $count)
+    // The sentence for a type's items with a fee but no conversion rate under a list's total, plain text, saying the
+    // count covers only the results shown with $filtered (see listNoFeeText())
+    public static function listNoRateText($type, $count, $filtered = false)
     {
         $number = number_format((int) $count);
+        if ($filtered) {
+            if ($type === 'ssl') {
+                return sprintf(ngettext("The cost of %s SSL certificate in these results is left out of the total because there's no conversion rate for its fee currency.",
+                    "The costs of %s SSL certificates in these results are left out of the total because there are no conversion rates for their fee currencies.",
+                    (int) $count), $number);
+            }
+            if ($type === 'hosting') {
+                return sprintf(ngettext("The cost of %s hosting service in these results is left out of the total because there's no conversion rate for its fee currency.",
+                    "The costs of %s hosting services in these results are left out of the total because there are no conversion rates for their fee currencies.",
+                    (int) $count), $number);
+            }
+            return sprintf(ngettext("The cost of %s domain in these results is left out of the total because there's no conversion rate for its fee currency.",
+                "The costs of %s domains in these results are left out of the total because there are no conversion rates for their fee currencies.",
+                (int) $count), $number);
+        }
         if ($type === 'ssl') {
             return sprintf(ngettext("%s SSL certificate's cost is left out of the total because there's no conversion rate for its fee currency.",
                 "%s SSL certificates' costs are left out of the total because there are no conversion rates for their fee currencies.",
@@ -184,14 +214,32 @@ class FeeNotes
     }
 
     /*
+     * Why a domain fee ($section 'domain') or SSL fee ('ssl') can't be deleted, given how many domains or SSL certificates
+     * use it, or '' when none does, plain text (the fee edit pages' Danger Zones remove only a fee nothing uses, as
+     * HostingFee::deleteRefusal() does for hosting fees)
+     */
+    public static function deleteRefusal($section, $count)
+    {
+        $count = (int) $count;
+        if ($count <= 0) return '';
+        if ($section === 'ssl') {
+            return sprintf(ngettext("%s SSL certificate uses this fee, so it can't be deleted.",
+                "%s SSL certificates use this fee, so it can't be deleted.", $count), number_format($count));
+        }
+        return sprintf(ngettext("%s domain uses this fee, so it can't be deleted.",
+            "%s domains use this fee, so it can't be deleted.", $count), number_format($count));
+    }
+
+    /*
      * The lines under a list's total: how many of its items have no fee, with a link to the missing fees, and how many
      * have no conversion rate, with the way to get one ($no_currency_count of those have a fee whose currency no longer
      * exists). Each line only when it has items, and '' when neither has. $type is 'domains', 'ssl', or 'hosting'.
+     * $filtered is whether any filter or keyword is on, so the lines say the counts cover only the results shown.
      */
-    public function listLines($type, $no_fee_count, $no_rate_count, $no_currency_count = 0)
+    public function listLines($type, $no_fee_count, $no_rate_count, $no_currency_count = 0, $filtered = false)
     {
-        return $this->lines($type, (int) $no_fee_count > 0 ? self::listNoFeeText($type, $no_fee_count) : '',
-            (int) $no_rate_count > 0 ? self::listNoRateText($type, $no_rate_count) : '', $no_rate_count, $no_currency_count,
+        return $this->lines($type, (int) $no_fee_count > 0 ? self::listNoFeeText($type, $no_fee_count, $filtered) : '',
+            (int) $no_rate_count > 0 ? self::listNoRateText($type, $no_rate_count, $filtered) : '', $no_rate_count, $no_currency_count,
             _('It tries again when this list loads, at most once an hour.'));
     }
 
@@ -218,15 +266,32 @@ class FeeNotes
             if ((int) $no_currency_count > 0) {
                 $html .= ' ' . $this->escape(_('Some of these fees use a currency that no longer exists. Edit the fee to choose its currency.'));
             }
-            // A rate update (or the retry) can only help a fee whose currency still exists. It needs write access and a
-            // CSRF token, as the Maintenance page's task has, so read-only users are told when DomainMOD tries again.
+            // A rate update (or the retry) can only help a fee whose currency still exists. It needs write access, so
+            // read-only users are told when DomainMOD tries again. Following a link never runs an action, and a form
+            // can't go inside this line, so the link goes to the Maintenance page and names the button there that runs
+            // it.
             if ((int) $no_currency_count < (int) $no_rate_count) {
                 $html .= ' ' . ($this->read_only ? $this->escape($retry_text)
-                    : $this->link('/maintenance/update-conversions.php?' . (new Csrf())->query(), _('Update Conversion Rates')));
+                    : sprintf($this->escape(_('Update the rates with Update Conversion Rates on the %sMaintenance%s page.')),
+                        '<a href="' . $this->escape($this->web_root . '/maintenance/') . '">', '</a>'));
             }
             $html .= '</span><BR>';
         }
         return $html;
+    }
+
+    /*
+     * A renewal month's "has no fee or rate" note, as a link to its type's missing fees (MISSING_URLS), where one fee
+     * clears it from every month, when $no_fee of its renewals have no fee. When none has (each has a fee whose currency
+     * has no rate, which Missing Fees doesn't list), the note stays plain. $text is the note, plain text, and $spoken
+     * (plain text too) is added after it for screen readers only, for a note such as a bare count that says too little.
+     */
+    public function missingLink($type, $text, $no_fee, $spoken = '')
+    {
+        $hidden = $spoken === '' ? '' : '<span class="visually-hidden"> ' . $this->escape($spoken) . '</span>';
+        if ((int) $no_fee <= 0) return $this->escape($text) . $hidden;
+        return '<a href="' . $this->escape($this->web_root . self::MISSING_URLS[$type]) . '">' . $this->escape($text)
+            . $hidden . '</a>';
     }
 
     private function link($url, $label)

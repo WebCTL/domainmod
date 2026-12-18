@@ -81,8 +81,10 @@ $asks_password = $sso_session && (int) ($profile_row['password_sign_in'] ?? 1) =
 if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_first_name != "" && $new_last_name != "" && $new_email_address != "") {
 
     // A value stored longer than its column (counted on the sanitized value), or with a four-byte character, is refused
-    if (mb_strlen($new_email_address, 'UTF-8') > 100 || preg_match('/[\x{10000}-\x{10FFFF}]/u', $new_email_address) === 1) {
-        $form->addFieldError('new_email_address', _('The email address can be at most 100 characters'));
+    if (mb_strlen($new_email_address, 'UTF-8') > DomainMOD\User::MAX_EMAIL || preg_match('/[\x{10000}-\x{10FFFF}]/u', $new_email_address) === 1) {
+        // TRANSLATORS: %s is a number of characters
+        $form->addFieldError('new_email_address', sprintf(ngettext('The email address can be at most %s character.', 'The email address can be at most %s characters.',
+            DomainMOD\User::MAX_EMAIL), DomainMOD\User::MAX_EMAIL));
     }
 
     // The rates for a new currency, looked up first, with no lock held (see Conversion::lookupRates())
@@ -165,6 +167,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_first_name != "" && $new_last_n
             $stmt->bindValue('timestamp', $timestamp, PDO::PARAM_STR);
             $stmt->bindValue('user_id', $_SESSION['s_user_id'], PDO::PARAM_INT);
             $stmt->execute();
+            // A new address is a new destination for the user's Email to me channel (see DomainMOD\Notify::emailAddressChanged())
+            if ($new_email_address !== $locked_user['email_address']) DomainMOD\Notify::emailAddressChanged($pdo, (int) $_SESSION['s_user_id']);
             $history_op->compare($history_before);
             $history_op->finish();
             $pdo->commit();
@@ -238,11 +242,17 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_first_name != "" && $new_last_n
                 if ($complete) {
                     $currency_to_save = $new_currency;
                     $conversion->writeRates($_SESSION['s_user_id'], $looked_up);
-                    // The new currency's own rate, when no fee uses it yet
+                    $kept_rate_ids = array_keys($looked_up);
+                    // The new currency's own rate, 1, always written (updating a row that's already there), so a
+                    // same-currency amount never shows "No rate"
                     $new_currency_id = (new DomainMOD\Currency())->getCurrencyId($new_currency);
-                    if ($new_currency_id && !$conversion->checkForConvRate($_SESSION['s_user_id'], $new_currency)) {
+                    if ($new_currency_id) {
                         $conversion->writeRates($_SESSION['s_user_id'], array((int) $new_currency_id => 1));
+                        $kept_rate_ids[] = (int) $new_currency_id;
                     }
+                    // Every other rate of the user's converts into the old currency, so it goes (see
+                    // Conversion::dropOtherRates()), and ensureRates() or the update task fetches it again
+                    $conversion->dropOtherRates($_SESSION['s_user_id'], $kept_rate_ids);
                 } else {
                     $currency_failed = true;
                 }
@@ -293,7 +303,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $new_first_name != "" && $new_last_n
                     ? _("Your currency wasn't changed, because its conversion rates took too long to look up. Try the change again in Settings -> User Profile.")
                     : _("Your currency wasn't changed, because its conversion rates couldn't be looked up. Try the change again in Settings -> User Profile.")) . '<BR>';
             } elseif ($currency_changing) {
-                $_SESSION['s_message_success'] .= _('Conversion Rates updated') . '<BR>';
+                $_SESSION['s_message_success'] .= _('Conversion Rates updated.') . '<BR>';
             }
             $_SESSION['s_message_success'] .= _('Your profile was updated.') . '<BR>';
 
@@ -366,7 +376,7 @@ if ($new_email_address != "") {
 } else {
     $temp_email_address = $base_email_address;
 }
-echo $form->showInputText('new_email_address', _('Email Address') . ' (100)', '', $unsanitize->text($temp_email_address), '100', '', '1', '', '');
+echo $form->showInputText('new_email_address', _('Email Address') . ' (' . DomainMOD\User::MAX_EMAIL . ')', '', $unsanitize->text($temp_email_address), (string) DomainMOD\User::MAX_EMAIL, '', '1', '', '');
 if ($asks_password) {
     echo $form->showInputText('current_password', _('Current Password'), _('Needed to change your email address, since password resets are sent to it.'), '', '72', 'current', '', '', '');
 }
@@ -424,7 +434,10 @@ if ($new_expiration_emails !== 0) {
     $temp_expiration_emails = $_SESSION['s_expiration_emails'];
 }
 
-echo $form->showSwitch(_('Subscribe to expiration emails for domains, hosting services, and SSL certificates?'), '', 'new_expiration_emails', $temp_expiration_emails, '', '<BR><BR>');
+// TRANSLATORS: The two %s wrap the link to the Notifications page in Settings and must stay.
+$notify_line = DomainMOD\Notify::isAvailable($pdo) ? sprintf(_('To get reminders and change alerts in a chat service or through a webhook, use %sSettings -> Notifications%s.'),
+    '<a href="' . htmlspecialchars(WEB_ROOT . '/settings/notifications/', ENT_QUOTES, 'UTF-8') . '">', '</a>') : '';
+echo $form->showSwitch(_('Subscribe to expiration emails for domains, hosting services, and SSL certificates?'), $notify_line, 'new_expiration_emails', $temp_expiration_emails, '', '<BR><BR>');
 
 echo $form->showSubmitButton(_('Update Profile'), '', '');
 echo $form->showFormBottom('');

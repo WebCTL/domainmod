@@ -343,6 +343,8 @@ abstract class ListQuery
 
         foreach ($this->exportKeyBatches($this->fromSql() . $filter_sql, $params, $keys_per_chunk) as $keys) {
 
+            $this->exportKeyBatch($keys);
+
             foreach (self::byteGroups($keys) as $group) {
 
                 $ids = array_values(array_unique(array_column($group, 'ks_id')));
@@ -366,6 +368,12 @@ abstract class ListQuery
             }
 
         }
+    }
+
+    // Called with each key batch exportChunks() reads, before its groups are read, so a list can read what its rows
+    // need once per batch rather than once per group (see DomainList::exportKeyBatch()). Nothing by default.
+    protected function exportKeyBatch(array $keys)
+    {
     }
 
     // A statement's rows one at a time, as a generator, so only the database driver's copy of a group is held in full
@@ -869,7 +877,10 @@ abstract class ListQuery
                 if ($direction !== 'asc' && $direction !== 'desc') continue;
                 $used[$index] = true;
                 foreach ($sort_map[$index] as $expression) {
-                    $terms[] = $expression . ' ' . strtoupper($direction);
+                    // An expression given as array(expression, direction) keeps its own direction (such as an empty-date
+                    // flag that keeps empty dates last whichever way the column is sorted)
+                    $terms[] = is_array($expression) ? $expression[0] . ' ' . $expression[1]
+                        : $expression . ' ' . strtoupper($direction);
                 }
             }
             if ($terms) break;

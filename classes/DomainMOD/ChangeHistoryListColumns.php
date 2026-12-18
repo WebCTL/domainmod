@@ -186,8 +186,13 @@ class ChangeHistoryListColumns extends ListColumns
     // The search box looks in the item names and the values, which are stored HTML-encoded
     public function searchExpressions()
     {
-        return array('lower' => array(), 'typed' => array(), 'idn' => array('ch.item_name'),
-            'encoded' => array('ch.item_name', 'ch.old_value', 'ch.new_value', 'ch.old_display', 'ch.new_display'));
+        // The plain ASCII fields (ChangeHistory::RAW_FIELDS, from 5.01.0) match the term as typed, the rest its HTML form
+        $raw = "ch.field IN ('" . implode("', '", ChangeHistory::RAW_FIELDS) . "')";
+        // Each CASE gives '' outside its fields, never NULL, so an excluded word (a NOT search) still matches the other rows
+        return array('lower' => array(), 'typed' => array('CASE WHEN ' . $raw . " THEN ch.old_value ELSE '' END",
+            'CASE WHEN ' . $raw . " THEN ch.new_value ELSE '' END"), 'idn' => array('ch.item_name'),
+            'encoded' => array('ch.item_name', 'CASE WHEN ' . $raw . " THEN '' ELSE ch.old_value END",
+            'CASE WHEN ' . $raw . " THEN '' ELSE ch.new_value END", 'ch.old_display', 'ch.new_display'));
     }
 
     // The action lines' counts for the operations on this page (see ChangeHistoryList::operationCounts())
@@ -205,6 +210,13 @@ class ChangeHistoryListColumns extends ListColumns
     public function plain($text)
     {
         return (string) $this->unsanitize->text((string) $text);
+    }
+
+    // A stored value as plain text for its field: a plain ASCII field (ChangeHistory::RAW_FIELDS) exactly as stored,
+    // anything else decoded once (see plain())
+    public function plainFor($field, $text)
+    {
+        return in_array((string) $field, ChangeHistory::RAW_FIELDS, true) ? (string) $text : $this->plain($text);
     }
 
     protected function cell(array $column, $row, $today)
@@ -260,7 +272,7 @@ class ChangeHistoryListColumns extends ListColumns
         // From 5.0.0, the audit trail's types, by the names their pages use
         $names = array('registrar' => _('Registrar'), 'reg_acct' => _('Registrar Account'), 'ssl_prov' => _('SSL Provider'),
             'ssl_acct' => _('SSL Provider Account'), 'host_prov' => _('Hosting Provider'), 'host_acct' => _('Hosting Account'),
-            'owner' => _('Owner'), 'category' => _('Category'), 'dns' => _('DNS Profile'), 'ip' => _('IP Address'),
+            'owner' => _('Owner'), 'category' => _('Category'), 'market' => _('Marketplace'), 'dns' => _('DNS Profile'), 'ip' => _('IP Address'),
             'dom_fee' => _('Domain Fee'), 'ssl_fee' => _('SSL Fee'), 'host_fee' => _('Hosting Fee'), 'ssl_type' => _('SSL Type'),
             'host_type' => _('Service Type'), 'dom_field' => _('Custom Domain Field'), 'ssl_field' => _('Custom SSL Field'),
             'host_field' => _('Custom Hosting Field'), 'segment' => _('Segment'), 'setting' => _('System Settings'),
@@ -294,7 +306,8 @@ class ChangeHistoryListColumns extends ListColumns
             'reg_acct' => '/assets/edit/registrar-account.php?raid=', 'ssl_prov' => '/assets/edit/ssl-provider.php?sslpid=',
             'ssl_acct' => '/assets/edit/ssl-provider-account.php?sslpaid=', 'host_prov' => '/assets/edit/host.php?whid=',
             'host_acct' => '/assets/edit/hosting-provider-account.php?hpaid=', 'owner' => '/assets/edit/account-owner.php?oid=',
-            'category' => '/assets/edit/category.php?pcid=', 'dns' => '/assets/edit/dns.php?dnsid=',
+            'category' => '/assets/edit/category.php?pcid=', 'market' => '/assets/edit/marketplace.php?mpid=',
+            'dns' => '/assets/edit/dns.php?dnsid=',
             'ip' => '/assets/edit/ip-address.php?ipid=', 'dom_fee' => '/assets/edit/registrar-fee.php?fee_id=',
             'ssl_fee' => '/assets/edit/ssl-provider-fee.php?fee_id=', 'host_fee' => '/assets/edit/hosting-fee.php?fee_id=',
             'ssl_type' => '/assets/edit/ssl-type.php?ssltid=', 'host_type' => '/assets/edit/hosting-type.php?htid=',
@@ -345,6 +358,10 @@ class ChangeHistoryListColumns extends ListColumns
             $name = (string) $row->old_display;
             return $name !== '' ? (string) (new Unsanitize())->text($name) : substr($field, 3);
         }
+        // A domain's offer (from 5.01.0, see DomainOffers), one field per offer, offer:<id>
+        if ($row->item_type === 'domain' && strpos($field, 'offer:') === 0) return _('Offer');
+        // A domain's Profit and Loss entry (from 5.01.0, see DomainLedger), one field per entry, ledger:<id>
+        if ($row->item_type === 'domain' && strpos($field, 'ledger:') === 0) return _('Profit and Loss Entry');
         // A custom field's display preference keeps the field's name at the time (see ChangeHistory::DISPLAY_FIELD_PREFIX)
         if (strpos($field, ChangeHistory::DISPLAY_FIELD_PREFIX) === 0) return self::displayFieldName($row);
 
@@ -415,14 +432,22 @@ class ChangeHistoryListColumns extends ListColumns
                 'services' => _('Hosting Services'), 'active' => _('Status'), 'notes' => _('Notes'));
         }
         if ($type === 'ssl') {
-            return $shared + array('name' => _('Host') . ' / ' . _('Label'), 'domain_id' => _('Domain'), 'subdomain_id' => _('Subdomain'),
-                'ssl_provider_id' => _('SSL Provider'), 'type_id' => _('Certificate Type'), 'issuer' => _('Issuer'));
+            return $shared + array('name' => _('Host / Label'), 'domain_id' => _('Domain'), 'subdomain_id' => _('Subdomain'),
+                'ssl_provider_id' => _('SSL Provider'), 'type_id' => _('Certificate Type'), 'issuer' => _('Issuer'),
+                'order_expiry_date' => _('Order Expiry Date'));
         }
         return $shared + array('domain' => _('Domain'), 'registrar_id' => _('Registrar'), 'dns_id' => _('DNS Profile'),
             'service_id' => _('Hosting Service'), 'services' => _('Hosting Services'), 'function' => _('Function'), 'autorenew' => _('Auto-Renewal'),
             'privacy' => _('Privacy Enabled'), 'dns_servers' => _('DNS Servers'), 'transfer_lock' => _('Transfer Lock'),
             'registry_problem' => _('Registry Problem'), 'epp_status' => _('Registry Status'), 'live_ns' => _('Live DNS Servers'),
-            'live_ips' => _('Live IP Addresses'));
+            'live_ips' => _('Live IP Addresses'), 'redirect_url' => _('Redirects To'), 'redirect_type' => _('Redirect Type'),
+            'redirect_state' => _('Redirect State'), 'redirect_found_http' => _('Redirect Found (HTTP)'),
+            'redirect_found_https' => _('Redirect Found (HTTPS)'), 'for_sale' => _('For Sale'),
+            'asking_price' => _('Asking Price'), 'min_offer' => _('Minimum Offer'), 'sale_currency_id' => _('Sale Currency'),
+            'for_sale_date' => _('For Sale Since'), 'listings' => _('Listed On'), 'offers' => _('Offers'),
+            'status_date' => _('Status Date'), 'ledger' => _('Profit and Loss Entries'),
+            'renewal_decision' => _('Renewal Decision'), 'renewal_decision_expiry' => _('Expiry Date at Decision'),
+            'renewal_decision_date' => _('Renewal Decision Date'));
     }
 
     protected function fieldCell($row)
@@ -517,8 +542,10 @@ class ChangeHistoryListColumns extends ListColumns
             $value = $this->valueText($row->item_type, $key, (string) ($entry['v'] ?? ''), (string) ($entry['d'] ?? ''),
                 !empty($entry['cb']));
             if (!empty($entry['cut'])) $value .= ' (' . _('Shortened') . ')';
-            // (a third element marks a domain name, a domain's own or an SSL certificate's linked one)
-            $lines[] = array($label, $value, $key === 'domain' || ($row->item_type === 'ssl' && $key === 'domain_id'));
+            // (a third element marks a domain name, a domain's own or an SSL certificate's linked one, or a domain's
+            // redirect address)
+            $lines[] = array($label, $value, $key === 'domain' || ($row->item_type === 'ssl' && $key === 'domain_id')
+                || ($row->item_type === 'domain' && in_array($key, ChangeHistory::RAW_FIELDS, true) && (string) ($entry['v'] ?? '') !== ''));
         }
         // A snapshot too large for its limit left some custom fields out (see ChangeHistory::snapshotJson())
         if (!empty($snapshot['_cut'])) {
@@ -547,6 +574,14 @@ class ChangeHistoryListColumns extends ListColumns
             return $this->plain($value);
         }
         $kind = ChangeHistory::FIELDS[$type][$field] ?? 'text';
+
+        // A domain's redirect (from 5.01.0, see RedirectCheck): Redirects To and the addresses its check found exactly as
+        // stored (plain ASCII, never decoded), its Redirect Type by name, and its Redirect check's state by name
+        if ($type === 'domain' && in_array($field, ChangeHistory::RAW_FIELDS, true)) return $value === '' ? _('None') : $value;
+        if ($type === 'domain' && $field === 'redirect_type') return RedirectCheck::typeChoices()[(int) $value] ?? (string) $value;
+        if ($type === 'domain' && $field === 'redirect_state') return RedirectCheck::stateName($value);
+        // System Settings' turned-on health checks, by name (see DomainHealth::settingText())
+        if ($type === 'setting' && $field === 'health_checks') return DomainHealth::settingText($value);
 
         // A watched domain's fields (see WatchCheck and WatchList)
         if ($type === 'watch') {
@@ -593,6 +628,15 @@ class ChangeHistoryListColumns extends ListColumns
         }
         if ($field === 'epp_status' && $value === '') return _('None');
         if ($field === 'autorenew' || $field === 'privacy') return (int) $value === 1 ? _('Yes') : _('No');
+        // A domain's for-sale details (from 5.01.0, see DomainInvesting): the switch as Yes or No, a price of 0.00 as
+        // None, and its listings as "Marketplace: URL" lines, or None
+        if ($type === 'domain' && $field === 'for_sale') return (int) $value === 1 ? _('Yes') : _('No');
+        if ($type === 'domain' && ($field === 'asking_price' || $field === 'min_offer')) {
+            return (float) $value == 0.0 ? _('None') : $this->plain($value);
+        }
+        if ($type === 'domain' && $field === 'listings') return $value === '' ? _('None') : $this->plain($value);
+        // A domain's renewal decision (from 5.01.0, see RenewalDecision) as its label, never its number
+        if ($type === 'domain' && $field === 'renewal_decision') return RenewalDecision::historyLabel($value);
         if ($type === 'hosting' && $field === 'billing_term') return Hosting::termLabel((int) $value);
         if ($kind === 'id') {
             if ($display !== '') return $this->plain($display);
@@ -629,7 +673,7 @@ class ChangeHistoryListColumns extends ListColumns
             return (int) $value === 0 ? _('None') : '#' . (int) $value;
         }
         $yes_no = array('reseller', 'admin', 'read_only', 'expiration_emails', 'use_smtp', 'use_watch_list', 'local_php_log',
-            'debug_mode', 'two_factor_required');
+            'debug_mode', 'two_factor_required', 'allow_calendar_feeds');
         if (in_array($field, $yes_no, true) || strpos($field, 'display_') === 0) return (int) $value === 1 ? _('Yes') : _('No');
         if ($type === 'user' && in_array($field, array('active', 'password_sign_in', 'sso_allowed'), true)) return (int) $value === 1 ? _('Yes') : _('No');
         if ($type === 'sso' && in_array($field, array('active', 'link_by_email', 'create_users', 'group_roles', 'require_mfa', 'provider_logout'), true)) {
@@ -650,6 +694,7 @@ class ChangeHistoryListColumns extends ListColumns
         if ($type === 'setting' && $field === 'history_retention_months') {
             return (int) $value === 0 ? _('Forever') : sprintf(ngettext('%s Year', '%s Years', (int) $value / 12), (int) $value / 12);
         }
+        if ($type === 'setting' && $field === 'sign_in_log_days') return SignInLog::retentionLabel((int) $value);
         if ($type === 'user_set' && $field === 'dark_mode') {
             return array('0' => _('Light'), '1' => _('Dark'), '2' => _('Auto (follows your system setting)'))[$value] ?? $value;
         }
@@ -668,6 +713,14 @@ class ChangeHistoryListColumns extends ListColumns
         // Single sign-on's link events, each with a fixed value code (no issuer, subject, or code is ever stored)
         if ($field === 'sso_linked' || $field === 'sso_unlinked' || $field === 'sso_link_code') {
             return array('linked' => _('Linked'), 'unlinked' => _('Unlinked'), 'made' => _('Link code made'))[$value] ?? '';
+        }
+        // An administrator ended a user's sign-in locks (admin/users/unlock.php)
+        if ($field === 'sign_in_unlocked') return $value === 'unlocked' ? _('Unlocked') : '';
+        // A user's calendar feed turned on, its choices saved, reset (a Save that widened it too), or turned off, with no
+        // token or hash ever stored (see CalendarFeed)
+        if ($field === 'calendar_feed') {
+            return array('on' => _('Turned on'), 'changed' => _('Choices changed'), 'reset' => _('Reset'),
+                'off' => _('Turned off'))[$value] ?? '';
         }
         if ($field === 'history_clear' || $field === 'history_clear_done') {
             return sprintf(ngettext('%s change', '%s changes', (int) $value), number_format((int) $value));
@@ -798,17 +851,20 @@ class ChangeHistoryListColumns extends ListColumns
                 $summary = '<span class="domainmod-history-text domainmod-history-preview">' . $this->esc(implode("\n", array_slice($lines, 0, self::SUMMARY_LINES))
                     . ($more ? "\n…" : '')) . '</span>';
             }
-            $full = $this->plain($value);
-            // A shortened value shows the text kept, never the whole note it came from
-            $label = $shortened !== '' ? _('Show retained text') : _('Show full text');
-            // The region's name is the row's own (each region on the page has a different one)
-            // TRANSLATORS: a long value's region, such as "example.com, Notes, From (change 1234)"
-            $region = sprintf(_('%1$s, %2$s, %3$s (change %4$s)'), $this->plain($row->item_name), self::fieldName($row),
-                $side === 'old' ? _('From') : _('To'), (int) $row->id);
-            $details = $full !== '' ? ' <details class="domainmod-history-details"><summary>' . $this->esc($label)
-                . '</summary><div class="domainmod-history-text" tabindex="0" role="region" aria-label="' . $this->esc($region) . '">'
-                . $this->esc($full) . '</div></details>' : '';
-            return $summary . $shortened . $details;
+            return $summary . $shortened . $this->fullText($row, $side, $this->plain($value), $shortened !== '');
+        }
+
+        // A domain's offer or Profit and Loss entry (from 5.01.0, see DomainOffers::historyValue() and
+        // DomainLedger::historyValue()): its details one per line, as a Notes change's lines are shown, at most
+        // SUMMARY_LINES of them in a preview that stays short however long its notes are, with the whole value a click away
+        if ($row->item_type === 'domain' && (strpos($field, 'offer:') === 0 || strpos($field, 'ledger:') === 0)) {
+            $text = $this->valueText('domain', $field, $value, $display);
+            if ($text === '') return $shortened;
+            $lines = (array) preg_split('/\r\n|\r|\n/', $text);
+            $more = count($lines) > self::SUMMARY_LINES;
+            return '<span class="domainmod-history-text domainmod-history-preview">' . $this->esc(implode("\n",
+                array_slice($lines, 0, self::SUMMARY_LINES)) . ($more ? "\n…" : '')) . '</span>' . $shortened
+                . $this->fullText($row, $side, $text, $shortened !== '');
         }
 
         // A watched domain's statuses, one code per line
@@ -827,7 +883,26 @@ class ChangeHistoryListColumns extends ListColumns
         $text = $this->valueText($row->item_type, $field, $value, $display, self::isCheckbox($row));
         if ($row->item_type === 'ssl' && $field === 'domain_id' && $display !== '') return $this->layout->ltr($text) . $shortened;
         if ($row->item_type === 'domain' && $field === 'domain') return $this->layout->ltr($text) . $shortened;
+        // A redirect address (ChangeHistory::RAW_FIELDS) is kept left to right too, but not None
+        if ($row->item_type === 'domain' && in_array($field, ChangeHistory::RAW_FIELDS, true) && $value !== '') {
+            return $this->layout->ltr($text) . $shortened;
+        }
         return $this->esc($text) . $shortened;
+    }
+
+    // A long value's whole stored text ($full, plain), a click away, or '' when it's empty. A shortened value shows the
+    // text kept, never the whole value it came from.
+    protected function fullText($row, $side, $full, $shortened)
+    {
+        if ($full === '') return '';
+        $label = $shortened ? _('Show retained text') : _('Show full text');
+        // The region's name is the row's own (each region on the page has a different one)
+        // TRANSLATORS: a long value's region, such as "example.com, Notes, From (change 1234)"
+        $region = sprintf(_('%1$s, %2$s, %3$s (change %4$s)'), $this->plain($row->item_name), self::fieldName($row),
+            $side === 'old' ? _('From') : _('To'), (int) $row->id);
+        return ' <details class="domainmod-history-details"><summary>' . $this->esc($label)
+            . '</summary><div class="domainmod-history-text" tabindex="0" role="region" aria-label="' . $this->esc($region) . '">'
+            . $this->esc($full) . '</div></details>';
     }
 
     // Whether every line of $old (blank ones too) is still in $new, so the change only added lines
@@ -929,7 +1004,8 @@ class ChangeHistoryListColumns extends ListColumns
             'scheduled_refresh' => _('Scheduled Refresh'), 'asset' => _('Asset Change'), 'maintenance' => _('Maintenance'),
             'custom_field' => _('Custom Field'), 'watch_list' => _('Watch List'), 'api' => _('API'),
             'upgrade' => _('Database Upgrade'), 'restore' => _('Restore'), 'system' => SOFTWARE_TITLE, 'segment' => _('Segment'),
-            'admin' => _('Administration'), 'account' => _('Account'), 'sso' => _('Single Sign-On'));
+            'admin' => _('Administration'), 'account' => _('Account'), 'sso' => _('Single Sign-On'),
+            'redirect_check' => _('Redirect Check'));
         return $sources[$source] ?? $source;
     }
 
@@ -938,6 +1014,7 @@ class ChangeHistoryListColumns extends ListColumns
     {
         return array(
             'bulk_AD' => _('Add Domains'),
+            'bulk_ASD' => _('Add Subdomains'),
             'bulk_RENEW' => _('Renew Domains (Update Expiry Date Only)'),
             'bulk_FR' => _('Renew Domains (Update Expiry Date, Mark as Active, Add Note)'),
             'bulk_E' => _('Mark as Expired'),
@@ -962,6 +1039,9 @@ class ChangeHistoryListColumns extends ListColumns
             'bulk_RWH' => _('Remove a Hosting Service'),
             'bulk_DD' => _('Delete Domains'),
             'bulk_AN' => _('Add a Note'),
+            'bulk_MFS' => _('Mark as For Sale'),
+            'bulk_RFS' => _('Remove from Sale'),
+            'bulk_SRD' => _('Set Renewal Decision'),
             'bulk_CF' => _('Update Custom Domain Field'),
             'bulk_ssl_AN' => _('Add a Note'),
             'bulk_ssl_FR' => _('Renew SSL Certificates (Update Expiry Date, Mark as Active, Add Note)'),
@@ -973,6 +1053,8 @@ class ChangeHistoryListColumns extends ListColumns
             'bulk_ssl_CPC' => _('Change Category'),
             'bulk_ssl_CIP' => _('Change IP Address'),
             'bulk_ssl_CED' => _('Change Expiry Date'),
+            'bulk_ssl_COE' => _('Change Order Expiry Date'),
+            'bulk_ssl_COF' => _('Copy Order Expiry Date from a Custom Field'),
             'bulk_ssl_CSA' => _('Change SSL Provider Account'),
             'bulk_ssl_CT' => _('Change Certificate Type'),
             'bulk_ssl_UCF' => _('Update Custom SSL Field'),
@@ -983,8 +1065,10 @@ class ChangeHistoryListColumns extends ListColumns
             'ssl_find' => _('Find Missing SSL Certificates'),
             'registrar_fee_add' => _('Fee Added'),
             'registrar_fee_edit' => _('Fee Changed'),
+            'registrar_fee_delete' => _('Fee Deleted'),
             'ssl_fee_add' => _('Fee Added'),
             'ssl_fee_edit' => _('Fee Changed'),
+            'ssl_fee_delete' => _('Fee Deleted'),
             'zero_out_domain_fees' => _('Missing Fees Set to Zero'),
             'zero_out_ssl_fees' => _('Missing Fees Set to Zero'),
             'registrar_account_edit' => _('Registrar Account Changed'),
@@ -1072,8 +1156,14 @@ class ChangeHistoryListColumns extends ListColumns
         $code = (string) ($row->op_note_code ?? '');
         $note = $this->plain($row->op_note ?? '');
         if ($code === 'fee') {
-            $added = substr((string) ($row->op_action ?? ''), -4) === '_add';
-            $parts[] = sprintf($added ? _('The fee for %s was added.') : _('The fee for %s was changed.'), $note);
+            $action = (string) ($row->op_action ?? '');
+            if (substr($action, -4) === '_add') {
+                $parts[] = sprintf(_('The fee for %s was added.'), $note);
+            } elseif (substr($action, -7) === '_delete') {
+                $parts[] = sprintf(_('The fee for %s was deleted.'), $note);
+            } else {
+                $parts[] = sprintf(_('The fee for %s was changed.'), $note);
+            }
         } elseif ($note !== '') {
             $parts[] = $note;
         }

@@ -53,9 +53,10 @@ $today = $time->userToday();
 $hosting_available = DomainMOD\Hosting::isAvailable($pdo);
 $hosting_today = $hosting_available ? DomainMOD\Hosting::hostingDate($pdo) : '';
 // The hosting services' payments in the chart's months, matched to them by year and month. The months follow the
-// user's date, as the domains' and certificates' do, while the hosting date decides which services are overdue.
-$renewal_hosting_months = $hosting_available ? $reporting->renewalHostingMonths(substr($today, 0, 7) . '-01',
-    DomainMOD\Hosting::addDays($reporting->renewalChartEnd($today), -1), $hosting_today) : array();
+// user's date, as the domains' and certificates' do, while the hosting date decides which services are overdue and
+// where the payments start, as Hosting Renewals and All Renewals count them.
+$renewal_hosting_months = $hosting_available ? $reporting->renewalHostingMonths($reporting->hostingChartStart($today,
+    $hosting_today), DomainMOD\Hosting::addDays($reporting->renewalChartEnd($today), -1), $hosting_today) : array();
 // The Reporting page's figures for Needs Attention (see ReportFigures), for the same day as the rest of the page: the
 // domains and SSL certificates at risk, as their At-Risk reports list them (read one at a time, so a very large
 // installation's renewals are never all in memory), and the items with no fee, which the fees reports' Missing Fees
@@ -102,6 +103,9 @@ $show_getting_started = $dashboard->showGettingStarted();
 
 // Administrators are warned when cron.php has stopped running (or, once there are domains, has never run)
 echo $schedule->healthAlert('dashboard', $show_getting_started);
+// and when a scheduled task keeps failing, by the request's live role, so an administrator demoted since signing in
+// doesn't see task names (see Scheduler::failureAlert())
+echo $schedule->failureAlert($system->authFlags()['admin'] === 1);
 
 // The one-time tips for administrators, gathered into the Suggestions card under the problems (Greg's choice,
 // 2026-11-27, see Dashboard::suggestions()), each with its own rules for when it shows
@@ -150,6 +154,10 @@ echo DomainMOD\MfaKeySuggestion::keyStateHtml($system, $pdo, $mfa_key_admin, $mf
 echo DomainMOD\Sso::problemHtml($system, $pdo, $mfa_key_admin, DEMO_INSTALLATION == true);
 // ===== END: Single sign-on, keys too old =====
 
+// Paused notification channels and alerts that couldn't be sent: the user's own, and for an administrator who isn't
+// read-only, the system channels' (see DomainMOD\Notify::problemHtml())
+echo DomainMOD\Notify::problemHtml($system, $pdo, $_SESSION, $mfa_key_admin === 1 && $mfa_key_flags['read_only'] !== 1, DEMO_INSTALLATION == true);
+
 // To add the API Secret to the Dynadot accounts that still use Dynadot's legacy API, which Dynadot plans to retire,
 // while there are any (see DomainMOD\DynadotSecretSuggestion), with the administrator and read-only flags as the
 // database has them, as admin/scheduler/suggestion.php checks them before hiding it
@@ -182,6 +190,13 @@ if ($hosting_available) {
 }
 $totals[] = array('/ssl/index.php?is_active=LIVE', 'bi-lock', number_format($total_live_ssl), ngettext('SSL Certificate', 'SSL Certificates', $total_live_ssl),
     sprintf(ngettext('%s SSL Certificate', '%s SSL Certificates', $total_live_ssl), number_format($total_live_ssl)));
+// The domains for sale, before Sold Domains, shown only while any is for sale (from the 5.01.0 update, see
+// DomainMOD\DomainInvesting), opening the Domains for Sale page
+$total_for_sale = (int) $figures->forSaleCount();
+if ($total_for_sale) {
+    $totals[] = array('/domains/for-sale.php', 'bi-tag', number_format($total_for_sale), ngettext('Domain for Sale', 'Domains for Sale', $total_for_sale),
+        sprintf(ngettext('%s Domain for Sale', '%s Domains for Sale', $total_for_sale), number_format($total_for_sale)));
+}
 if ($total_sold_domains) {
     $totals[] = array('/domains/index.php?is_active=10', 'bi-cart', number_format($total_sold_domains), ngettext('Sold Domain', 'Sold Domains', $total_sold_domains),
         sprintf(ngettext('%s Sold Domain', '%s Sold Domains', $total_sold_domains), number_format($total_sold_domains)));
@@ -224,6 +239,17 @@ if (DomainMOD\WatchList::isEnabled()) {
     $watch_list = new DomainMOD\WatchList($pdo, (int) ($_SESSION['s_user_id'] ?? 0));
     $watch_filter = $watch_list->filterParts(DomainMOD\WatchList::normalizeState(array('stage' => 'pending_delete')));
     $watch_count_pending_delete = $watch_list->count($watch_filter['sql'], $watch_filter['params']);
+}
+
+// Live redirect domains whose Redirect check is at Problem (DomainMOD\DomainHealth), counted through the Domains list's
+// own query and filter, so the item's count is what its link lists (only while the Redirect check is on and built)
+$redirect_count_problem = 0;
+if (DomainMOD\DomainHealth::redirectShown($pdo)) {
+    $redirect_list = new DomainMOD\DomainList($pdo, (int) ($_SESSION['s_user_id'] ?? 0),
+        DomainMOD\CustomField::readFilterFields($pdo, 'domain_fields'));
+    $redirect_parts = $redirect_list->filterParts(DomainMOD\DomainList::normalizeState(array('redirect' => 'problem')), '',
+        'YYYY-MM-DD', 'YYYY-MM-DD');
+    $redirect_count_problem = $redirect_list->count(DomainMOD\DomainList::filterSql($redirect_parts));
 }
 
 // Each item: its count, sentence, hint, colour (a Bootstrap colour, for the icon's tint), icon, and link. At Risk counts
@@ -276,6 +302,14 @@ if ($watch_count_pending_delete) {
         sprintf(ngettext('%s watched domain is about to drop', '%s watched domains are about to drop', $watch_count_pending_delete), number_format($watch_count_pending_delete)),
         $watch_count_pending_delete === 1 ? _('Its deletion is pending at the registry.') : _('Their deletion is pending at the registry.'),
         'info', 'bi-binoculars', '/watch/?stage=pending_delete');
+}
+if ($redirect_count_problem) {
+    $attention[] = array($redirect_count_problem,
+        sprintf(ngettext("%s redirect isn't working", "%s redirects aren't working", $redirect_count_problem), number_format($redirect_count_problem)),
+        $redirect_count_problem === 1
+            ? _("Its last two counted checks didn't pass.")
+            : _("Their last two counted checks didn't pass."),
+        'warning', 'bi-signpost-split', '/domains/?redirect=problem');
 } ?>
 <div class="row g-4 mt-0">
     <div class="col-xl">
@@ -464,8 +498,9 @@ if ($pill_blocks) { ?>
 // certificates renewing in them, as SSL Renewals counts them, each read one at a time and added to its month's bar, so
 // a very large installation's renewals are never all in memory. The chart shows once it has anything to show.
 $renewal_chart_end = $reporting->renewalChartEnd($today);
+// The certificates are read in renewal date order, as SSL Renewals reads them, so their costs add up the same
 $renewal_months = $reporting->renewalMonthsBoth($reporting->renewalDomainsEach($renewal_chart_end),
-    $reporting->renewalCertsEach($renewal_chart_end), $today, $hosting_available ? $renewal_hosting_months : null);
+    $reporting->renewalCertsEach($renewal_chart_end, 'renewal_date'), $today, $hosting_available ? $renewal_hosting_months : null);
 $renewal_count = 0;
 foreach ($renewal_months as $renewal_month) $renewal_count += $renewal_month['domains']['count'] + $renewal_month['certs']['count'];
 
@@ -480,6 +515,7 @@ if ($renewal_count || $renewal_hosting_months) {
             <?php echo $reporting->renewalMonthsBothTable($renewal_months); ?>
         </details>
         <div class="ms-auto d-flex flex-wrap column-gap-3">
+            <a href="<?php echo WEB_ROOT; ?>/reporting/upcoming-renewals.php" class="link-underline-opacity-0 link-underline-opacity-75-hover"><?php echo _('All Renewals'); ?> <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
             <a href="<?php echo WEB_ROOT; ?>/reporting/domains/upcoming-renewals.php" class="link-underline-opacity-0 link-underline-opacity-75-hover"><?php echo _('Domain Renewals'); ?> <i class="bi bi-arrow-right" aria-hidden="true"></i></a><?php
             if ($hosting_available) { ?>
                 <a href="<?php echo WEB_ROOT; ?>/reporting/hosting/upcoming-renewals.php" class="link-underline-opacity-0 link-underline-opacity-75-hover"><?php echo _('Hosting Renewals'); ?> <i class="bi bi-arrow-right" aria-hidden="true"></i></a><?php

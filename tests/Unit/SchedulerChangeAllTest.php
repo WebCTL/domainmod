@@ -23,6 +23,7 @@ namespace DomainMOD\Tests\Unit;
 
 use DomainMOD\Layout;
 use DomainMOD\Scheduler;
+use DomainMOD\SslFind;
 use DomainMOD\Tests\Support\Instance;
 use DomainMOD\Tests\Support\RecordingPdo;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -65,7 +66,7 @@ class SchedulerChangeAllTest extends TestCase
         $pdo = $this->pdo(array(4, 5));
         $counts = $this->scheduler($pdo)->enableAll();
 
-        $this->assertSame(array('changed' => 2, 'running' => 0, 'skipped' => 0), $counts);
+        $this->assertSame(array('changed' => 2, 'running' => 0, 'skipped' => 0, 'ssl_find_enabled' => false), $counts);
         $this->assertStringContainsString("WHERE active = '0'", $pdo->statementsWith('WHERE active =')[0]['sql']);
         $updates = $pdo->statementsWith('UPDATE scheduler');
         $this->assertSame(array(4, 5), array_column(array_column($updates, 'params'), 'id'));
@@ -85,7 +86,7 @@ class SchedulerChangeAllTest extends TestCase
             $pdo = $this->pdo(array(1, 2, 3), array(), array(2));
             $counts = $this->scheduler($pdo)->$method();
 
-            $this->assertSame(array('changed' => 2, 'running' => 0, 'skipped' => 0), $counts, $method);
+            $this->assertSame(array('changed' => 2, 'running' => 0, 'skipped' => 0) + $this->enableShape($method), $counts, $method);
             $this->assertCount(3, $pdo->statementsWith('RELEASE_LOCK'));
         }
     }
@@ -98,7 +99,7 @@ class SchedulerChangeAllTest extends TestCase
             $pdo = $this->pdo(array(1, 2, 3), array(2));
             $counts = $this->scheduler($pdo)->$method();
 
-            $this->assertSame(array('changed' => 2, 'running' => 1, 'skipped' => 0), $counts, $method);
+            $this->assertSame(array('changed' => 2, 'running' => 1, 'skipped' => 0) + $this->enableShape($method), $counts, $method);
             $this->assertSame(array(1, 3), array_column(array_column($pdo->statementsWith('UPDATE scheduler'), 'params'), 'id'));
             $released = array_column(array_column($pdo->statementsWith('RELEASE_LOCK'), 'params'), 'lock_name');
             $this->assertCount(2, $released);
@@ -114,10 +115,37 @@ class SchedulerChangeAllTest extends TestCase
             $pdo = $this->pdo(array());
             $counts = $this->scheduler($pdo)->$method();
 
-            $this->assertSame(array('changed' => 0, 'running' => 0, 'skipped' => 0), $counts, $method);
+            $this->assertSame(array('changed' => 0, 'running' => 0, 'skipped' => 0) + $this->enableShape($method), $counts, $method);
             $this->assertSame(array(), $pdo->statementsWith('UPDATE scheduler'));
             $this->assertSame(array(), $pdo->statementsWith('GET_LOCK'));
         }
+    }
+
+    // Enable All says whether it turned on Find Missing SSL Certificates (task 7 here), so update.php warns about cron's
+    // time limit only then: not when it was already on (changed elsewhere), its lock was busy, or it couldn't run yet
+    public function testEnableAllSaysWhetherItTurnedOnFindMissingSslCertificates()
+    {
+        $enable = function (array $running = array(), array $update = array(), $ready = true) {
+            $pdo = $this->pdo(array(1, 7), $running, $update);
+            $reflection = new \ReflectionProperty(SslFind::class, 'ready');
+            $reflection->setValue(null, array(spl_object_id($pdo) => $ready));
+            return $this->scheduler($pdo)->enableAll();
+        };
+
+        $this->assertSame(array('changed' => 2, 'running' => 0, 'skipped' => 0, 'ssl_find_enabled' => true), $enable());
+        $this->assertSame(array('changed' => 1, 'running' => 0, 'skipped' => 0, 'ssl_find_enabled' => false), $enable(array(), array(7)));
+        $this->assertSame(array('changed' => 1, 'running' => 1, 'skipped' => 0, 'ssl_find_enabled' => false), $enable(array(7)));
+        $this->assertSame(array('changed' => 1, 'running' => 0, 'skipped' => 1, 'ssl_find_enabled' => false), $enable(array(), array(), false));
+        // another task changed elsewhere doesn't count against it
+        $this->assertSame(array('changed' => 1, 'running' => 0, 'skipped' => 0, 'ssl_find_enabled' => true), $enable(array(), array(1)));
+        // Disable All's counts stay as they were
+        $this->assertArrayNotHasKey('ssl_find_enabled', $this->scheduler($this->pdo(array(1, 7)))->disableAll());
+    }
+
+    // The extra count Enable All returns, false when it didn't turn on Find Missing SSL Certificates
+    private function enableShape($method)
+    {
+        return $method === 'enableAll' ? array('ssl_find_enabled' => false) : array();
     }
 
     // A failed update still releases the task's lock
@@ -152,7 +180,8 @@ class SchedulerChangeAllTest extends TestCase
             Scheduler::changeAllMessage(true, 0, 2));
     }
 
-    // Disable All shows while any task is active, as a confirmed action that goes to the handler with the CSRF token
+    // Disable All shows while any task is active, as a confirmed action whose Yes button posts a=da to the handler with
+    // the CSRF token
     public function testDisableAllShowsWhileATaskIsActive()
     {
         define('DEMO_INSTALLATION', false);
@@ -162,7 +191,9 @@ class SchedulerChangeAllTest extends TestCase
         $this->assertStringContainsString('Disable All', $html);
         $this->assertStringNotContainsString('Enable All', $html);
         $this->assertStringContainsString('data-bs-toggle="modal"', $html);
-        $this->assertStringContainsString('update.php?a=da&amp;csrf_token=' . $_SESSION['s_csrf_token'], $html);
+        $this->assertStringContainsString('<form method="post" action="update.php" class="d-inline"><input type="hidden" name="csrf_token" value="' . $_SESSION['s_csrf_token'] . '">', $html);
+        $this->assertStringContainsString('name="a" value="da"', $html);
+        $this->assertStringNotContainsString('csrf_token=', $html);
         $this->assertStringContainsString("Disable every task? They won&#039;t run on their schedule until you enable them again, but Run Now still runs them.", $html);
     }
 
@@ -175,7 +206,8 @@ class SchedulerChangeAllTest extends TestCase
 
         $this->assertStringContainsString('Enable All', $html);
         $this->assertStringNotContainsString('Disable All', $html);
-        $this->assertStringContainsString('update.php?a=ea&amp;csrf_token=' . $_SESSION['s_csrf_token'], $html);
+        $this->assertStringContainsString('<form method="post" action="update.php" class="d-inline"><input type="hidden" name="csrf_token" value="' . $_SESSION['s_csrf_token'] . '">', $html);
+        $this->assertStringContainsString('name="a" value="ea"', $html);
         $this->assertStringContainsString('Enable every task? This includes Refresh Domains, which looks up your domains with registrar APIs, RDAP and WHOIS servers, and DNS resolvers.', $html);
     }
 
@@ -196,9 +228,9 @@ class SchedulerChangeAllTest extends TestCase
         define('DEMO_INSTALLATION', false);
         $_SESSION['s_read_only'] = '0';
 
-        $this->assertStringContainsString('a=da&amp;', $this->pageActions(array('1', '1')));
-        $this->assertStringContainsString('a=ea&amp;', $this->pageActions(array('0', '0')));
-        $this->assertStringContainsString('a=da&amp;', $this->pageActions(array('0', '1')));
+        $this->assertStringContainsString('name="a" value="da"', $this->pageActions(array('1', '1')));
+        $this->assertStringContainsString('name="a" value="ea"', $this->pageActions(array('0', '0')));
+        $this->assertStringContainsString('name="a" value="da"', $this->pageActions(array('0', '1')));
     }
 
     public function testNothingShowsWithoutTasks()
@@ -227,14 +259,15 @@ class SchedulerChangeAllTest extends TestCase
         $this->assertSame('', $this->pageActions(array('0', '0')));
     }
 
-    // The handler checks the admin, the CSRF token, and read-only users before anything else, refuses the demo before
-    // it changes anything, and is reached from the page
+    // The handler checks the admin, that it's a POST with the CSRF token (a GET goes back to the Task Scheduler with
+    // nothing changed), and read-only users before anything else, refuses the demo before it changes anything, and is
+    // reached from the page
     public function testTheHandlerRefusesWhatItShould()
     {
         $source = file_get_contents(dirname(__DIR__, 2) . '/admin/scheduler/update.php');
         $handler = strpos($source, "if (\$a == 'da' || \$a == 'ea')");
         $this->assertNotFalse($handler);
-        foreach (array('$system->checkAdminUser(', '$csrf->check(', '$system->readOnlyCheck(') as $check) {
+        foreach (array('$system->checkAdminUser(', '$csrf->checkPost(', '$system->readOnlyCheck(') as $check) {
             $this->assertNotFalse(strpos($source, $check));
             $this->assertLessThan($handler, strpos($source, $check));
         }
@@ -289,7 +322,7 @@ class SchedulerChangeAllTest extends TestCase
 
     // A database with these tasks to change, where the tasks in $running hold their locks, and the tasks in $update were
     // changed by someone else after they were read (or every update throws $update). Task 4 runs daily at 07:00 New
-    // York time, and every other task every 5 minutes in UTC.
+    // York time, and every other task every 5 minutes in UTC. Task 7 is Find Missing SSL Certificates.
     private function pdo(array $ids, array $running = array(), $update = array())
     {
         $rows = array_map(function ($id) {
@@ -301,7 +334,8 @@ class SchedulerChangeAllTest extends TestCase
             'WHERE id = :task_id' => function ($sql, $params) {
                 return $params['task_id'] === 4
                     ? array(array('id' => 4, 'expression' => '0 7 * * *', 'timezone' => 'America/New_York'))
-                    : array(array('id' => $params['task_id'], 'expression' => '*/5 * * * *', 'timezone' => 'UTC'));
+                    : array(array('id' => $params['task_id'], 'expression' => '*/5 * * * *', 'timezone' => 'UTC',
+                        'slug' => $params['task_id'] === 7 ? 'ssl-find' : 'cleanup'));
             },
             'GET_LOCK' => function ($sql, $params) use ($running) {
                 $id = (int) substr($params['lock_name'], strrpos($params['lock_name'], '_') + 1);

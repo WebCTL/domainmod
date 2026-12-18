@@ -75,6 +75,8 @@ class ChangeHistoryFieldNames
                 return array('name' => _('Owner Name'), 'notes' => $notes);
             case 'category':
                 return array('name' => _('Category Name'), 'stakeholder' => _('Stakeholder'), 'notes' => $notes);
+            case 'market':
+                return array('name' => _('Marketplace Name'), 'url' => _("Marketplace's URL"), 'notes' => $notes);
             case 'dns':
                 $names = array('name' => _('Profile Name'));
                 for ($n = 1; $n <= 10; $n++) {
@@ -113,8 +115,14 @@ class ChangeHistoryFieldNames
                     'debug_mode' => _('Debugging Mode'), 'local_php_log' => _('Local PHP Log'),
                     'two_factor_required' => _('Require MFA for All Users'),
                     'password_sign_in_admins_only' => _('Password Sign-In'),
-                    'history_retention_months' => _('Keep change history for'), 'use_watch_list' => _('Use the Watch List'),
-                    'db_version' => _('Database Version')) + $defaults;
+                    'history_retention_months' => _('Keep change history for'), 'sign_in_log_days' => _('Keep the sign-in log for'), 'use_watch_list' => _('Use the Watch List'),
+                    'health_checks' => _('Domain Health Checks'), 'allow_calendar_feeds' => _('Allow calendar feeds'),
+                    'db_version' => _('Database Version'),
+                    'for_sale_title' => sprintf('%1$s (%2$s)', _('Title'), _('Domains for Sale')),
+                    'for_sale_intro' => sprintf('%1$s (%2$s)', _('Introduction'), _('Domains for Sale')),
+                    'for_sale_contact' => sprintf('%1$s (%2$s)', _('Contact Line'), _('Domains for Sale')),
+                    'for_sale_language' => sprintf('%1$s (%2$s)', _('Page Language'), _('Domains for Sale')),
+                    'record_renewals' => _("Tick 'Record Renewals' by Default")) + $defaults;
             case 'user':
                 return array('first_name' => _('First Name'), 'last_name' => _('Last Name'), 'username' => _('Username'),
                     'email_address' => _('Email Address'), 'admin' => _('Admin Privileges'), 'read_only' => _('Read-Only'),
@@ -123,7 +131,8 @@ class ChangeHistoryFieldNames
                     'recovery_codes' => _('Recovery Codes Regenerated'),
                     'devices_forgotten' => _('Remembered Devices Forgotten'), 'password_sign_in' => _('Password Sign-In') . '?',
                     'sso_allowed' => _('Single Sign-On Allowed') . '?', 'sso_linked' => _('Single Sign-On Account'),
-                    'sso_unlinked' => _('Single Sign-On Account'), 'sso_link_code' => _('Single Sign-On Link Code'));
+                    'sso_unlinked' => _('Single Sign-On Account'), 'sso_link_code' => _('Single Sign-On Link Code'),
+                    'sign_in_unlocked' => _('Sign-In Unlocked'), 'calendar_feed' => _('Calendar Feed'));
             case 'sso':
                 return array('active' => _('Single Sign-On'), 'name' => _('Provider Name'), 'issuer' => _('Issuer URL'),
                     'client_id' => _('Client ID'), 'client_secret' => _('Client Secret'),
@@ -159,12 +168,22 @@ class ChangeHistoryFieldNames
                     'display_domain_fee' => $column(_('Fee'), $domain_page),
                     'display_domain_lock' => $column(_('Transfer Lock'), $domain_page),
                     'display_domain_live_dns' => $column(_('Live DNS'), $domain_page),
+                    'display_domain_health' => $column(_('Health'), $domain_page),
+                    'display_domain_for_sale' => $column(_('For Sale'), $domain_page),
+                    'display_domain_asking_price' => $column(_('Asking Price'), $domain_page),
+                    'display_domain_min_offer' => $column(_('Minimum Offer'), $domain_page),
+                    'display_domain_listed_on' => $column(_('Listed On'), $domain_page),
+                    'display_domain_offers' => $column(_('Offers'), $domain_page),
+                    'display_domain_highest_offer' => $column(_('Highest Offer'), $domain_page),
+                    'display_domain_latest_offer' => $column(_('Latest Offer'), $domain_page),
+                    'display_domain_renewal_decision' => $column(_('Renewal Decision'), $domain_page),
                     'display_ssl_owner' => $column(_('Owner'), $ssl_page),
                     'display_ssl_provider' => $column(_('SSL Provider'), $ssl_page),
                     'display_ssl_account' => $column(_('Account'), $ssl_page),
                     'display_ssl_domain' => $column(_('Domain'), $ssl_page),
                     'display_ssl_type' => $column(_('SSL Type'), $ssl_page),
                     'display_ssl_expiry_date' => $column(_('Expiry Date'), $ssl_page),
+                    'display_ssl_order_expiry_date' => $column(_('Order Expiry Date'), $ssl_page),
                     'display_ssl_ip' => $column(_('IP Address'), $ssl_page),
                     'display_ssl_category' => $column(_('Category'), $ssl_page),
                     'display_ssl_fee' => $column(_('Fee'), $ssl_page),

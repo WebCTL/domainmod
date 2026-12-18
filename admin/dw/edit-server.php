@@ -40,16 +40,21 @@ require_once DIR_INC . '/settings/dw-edit-server.inc.php';
 
 $system->authCheck();
 $system->checkAdminUser($_SESSION['s_is_admin'] ?? 0);
-if ($_SERVER['REQUEST_METHOD'] == 'POST') $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/'); // read-only users can't delete or change data
+$dwsid = (int) ($_GET['dwsid'] ?? 0);
+// A refused user goes back to this page, since the Referer can be missing or another site's
+if ($_SERVER['REQUEST_METHOD'] == 'POST') $system->readOnlyCheck(WEB_ROOT . '/admin/dw/edit-server.php?dwsid=' . $dwsid); // read-only users can't delete or change data
 $pdo = $deeb->cnxx;
 
-$del = (int) ($_GET['del'] ?? 0);
+$del = DomainMOD\Form::postedAction('del') ? 1 : 0; // the Danger Zone's delete, posted (see DomainMOD\Layout::dangerZone())
 
-$dwsid = (int) ($_GET['dwsid'] ?? 0);
 $new_name = isset($_POST['new_name']) ? $sanitize->text($_POST['new_name']) : '';
 $new_host = isset($_POST['new_host']) ? $sanitize->text($_POST['new_host']) : '';
-$new_protocol = is_string($_POST['new_protocol'] ?? null) ? $_POST['new_protocol'] : '';
-$new_port = (int) ($_POST['new_port'] ?? 0);
+$new_host_text = is_string($_POST['new_host'] ?? null) ? $_POST['new_host'] : '';
+// https in any case, or http, saved in lowercase (see DomainMOD\DwBuild::protocolFor())
+$new_protocol = is_string($_POST['new_protocol'] ?? null) ? strtolower($_POST['new_protocol']) : '';
+// The port as typed, checked as text, and shown again as typed after a failed save
+$new_port_text = is_scalar($_POST['new_port'] ?? null) ? (string) $_POST['new_port'] : '';
+$new_port = (int) (DomainMOD\OutboundGuard::portFromText($new_port_text) ?? 0);
 $new_username = isset($_POST['new_username']) ? $sanitize->text($_POST['new_username']) : '';
 $new_api_token = isset($_POST['new_api_token']) ? $sanitize->text($_POST['new_api_token']) : '';
 $new_hash = isset($_POST['new_hash']) ? $sanitize->text($_POST['new_hash']) : '';
@@ -62,7 +67,97 @@ $new_dwsid = (int) ($_POST['new_dwsid'] ?? 0);
 // an unticked checkbox isn't posted, so a missing value means certificate checks are off
 $new_verify_ssl = (int) ($_POST['new_verify_ssl'] ?? 0) === 1 ? 1 : 0;
 
+if ($del === 1) {
+
+    // A refusal, like every outcome that doesn't delete, goes back to the edit page, so the POST never draws it
+    $edit_page = WEB_ROOT . '/admin/dw/edit-server.php?dwsid=' . $dwsid;
+    $csrf = new DomainMOD\Csrf();
+    $csrf->check($edit_page);
+    $system->readOnlyCheck($edit_page); // read-only users can't delete or change data
+
+    $stmt = $pdo->prepare("
+        SELECT `name`, `host`
+        FROM dw_servers
+        WHERE id = :dwsid");
+    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
+    $stmt->execute();
+    $result = $stmt->fetch();
+    $stmt->closeCursor();
+
+    if ($result) {
+
+        $new_name = $result->name;
+        $new_host = $result->host;
+
+    }
+
+    $stmt = $pdo->prepare("
+        DELETE FROM dw_accounts
+        WHERE server_id = :dwsid");
+    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
+    $stmt->execute();
+
+    $stmt = $pdo->prepare("
+        DELETE FROM dw_dns_records
+        WHERE server_id = :dwsid");
+    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
+    $stmt->execute();
+
+    $stmt = $pdo->prepare("
+        DELETE FROM dw_dns_zones
+        WHERE server_id = :dwsid");
+    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
+    $stmt->execute();
+
+    $stmt = $pdo->prepare("
+        DELETE FROM dw_servers
+        WHERE id = :dwsid");
+    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
+    $stmt->execute();
+
+    $dwstats = new DomainMOD\DwStats();
+    $dwstats->updateDwTotalsTable();
+
+    $_SESSION['s_message_success'] .= sprintf(_('Server %s (%s) deleted'), $new_name, $new_host) . '<BR>';
+
+    header("Location: servers.php");
+    exit;
+
+}
+
 if ($_SERVER['REQUEST_METHOD'] == 'POST') {
+
+    /*
+     * The host and port are checked before the save starts (see DomainMOD\OutboundGuard::saveCheck()), on the raw
+     * submitted text, so a port of 2087.5 isn't read as 2087, and the host is stored as it was checked. The host is
+     * checked even when the port or protocol isn't valid, so a refused address is always shown beside their errors. Any
+     * problem stops the save. A host that doesn't resolve is saved, with a warning once the save has succeeded.
+     */
+    $destination_ok = true;
+    $destination_warning = '';
+    $port_valid = DomainMOD\OutboundGuard::portFromText($new_port_text) !== null;
+    if ($new_port_text !== '' && !$port_valid) {
+        $form->addFieldError('new_port', _('Enter a port from 1 to 65535.'));
+        $destination_ok = false;
+    }
+    if ($new_protocol !== '' && DomainMOD\DwBuild::protocolFor($new_protocol) === '') {
+        $form->addFieldError('new_protocol', _('Choose the secured (https) or unsecured (http) protocol.'));
+        $destination_ok = false;
+    }
+    if ($new_host_text !== '') {
+        $destination_check = DomainMOD\OutboundGuard::saveCheck($new_host_text, $port_valid ? $new_port : null,
+            DomainMOD\OutboundGuard::ADMIN_DW, 100);
+        if ($destination_check['host_error'] !== '') $form->addFieldError('new_host', $destination_check['host_error']);
+        if ($destination_check['port_error'] !== '') $form->addFieldError('new_port', $destination_check['port_error']);
+        if ($destination_check['page_error'] !== '') {
+            $_SESSION['s_message_danger'] = ($_SESSION['s_message_danger'] ?? '') . $destination_check['page_error'] . '<BR>';
+        }
+        $destination_ok = $destination_ok && $destination_check['host_error'] === '' && $destination_check['port_error'] === ''
+            && $destination_check['page_error'] === '';
+        // The host as it was checked (lowercase ASCII, any trailing dot kept), which has no character to escape
+        if ($destination_ok) $new_host = $destination_check['host'];
+        $destination_warning = $destination_check['warning'];
+    }
 
     /*
      * An empty API Token or Remote Access Key/Hash field keeps the saved value, so each column is only set when
@@ -83,12 +178,22 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
     $saved = $stmt->fetch();
     $stmt->closeCursor();
 
+    // The server may have been deleted while the form was open, and then nothing is saved
+    if (!$saved) {
+
+        if ($pdo->InTransaction()) $pdo->rollback();
+        $_SESSION['s_message_danger'] = ($_SESSION['s_message_danger'] ?? '') . _('That server no longer exists.') . '<BR>';
+        header("Location: servers.php");
+        exit;
+
+    }
+
     $api_token_to_store = DomainMOD\Form::savedSecretToStore($new_api_token, $new_api_token_remove);
     $hash_to_store = DomainMOD\Form::savedSecretToStore($new_hash, $new_hash_remove);
     $api_token_after_save = $api_token_to_store ?? ($saved ? (string) $saved->api_token : '');
     $hash_after_save = $hash_to_store ?? ($saved ? (string) $saved->hash : '');
 
-    if ($new_name == "" || $new_host == "" || $new_protocol == "" || $new_port === 0 || $new_username == "" || ($api_token_after_save === '' && $hash_after_save === '')
+    if (!$destination_ok || $new_name == "" || $new_host == "" || $new_protocol == "" || $new_port === 0 || $new_username == "" || ($api_token_after_save === '' && $hash_after_save === '')
     ) {
 
         if ($pdo->InTransaction()) $pdo->rollback();
@@ -102,7 +207,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         if ($new_protocol == "") {
             $form->addFieldError('new_protocol', _('Enter the protocol'));
         }
-        if ($new_port === 0) {
+        if ($new_port_text === '') {
             $form->addFieldError('new_port', _('Enter the port'));
         }
         if ($new_username == "") {
@@ -169,11 +274,15 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         $_SESSION['s_message_success'] .= sprintf(_('Server %s (%s) updated'), $new_name, $new_host) . '<BR>';
         $http_warning = DomainMOD\DwServers::httpWarning($new_protocol, $new_name);
         if ($http_warning !== '') $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . $http_warning . '<BR>';
+        if ($destination_warning !== '') $_SESSION['s_message_warning'] = ($_SESSION['s_message_warning'] ?? '') . $destination_warning . '<BR>';
 
         header("Location: servers.php");
         exit;
 
     }
+
+    // Shown again as typed after a failed save (the field escapes it)
+    $new_port = $new_port_text;
 
 } else {
 
@@ -196,62 +305,15 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         $new_verify_ssl = (int) $result->verify_ssl;
         $new_notes = $result->notes;
 
-    }
+    } else {
 
-}
-if ($del === 1) {
-
-    $csrf = new DomainMOD\Csrf();
-    $csrf->check($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/');
-    $system->readOnlyCheck($_SERVER['HTTP_REFERER'] ?? WEB_ROOT . '/'); // read-only users can't delete or change data
-
-    $stmt = $pdo->prepare("
-        SELECT `name`, `host`
-        FROM dw_servers
-        WHERE id = :dwsid");
-    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
-    $stmt->execute();
-    $result = $stmt->fetch();
-    $stmt->closeCursor();
-
-    if ($result) {
-
-        $new_name = $result->name;
-        $new_host = $result->host;
+        // A server that doesn't exist (deleted, or a mistyped or made-up link) goes back to the list with a message,
+        // rather than an empty form
+        $_SESSION['s_message_danger'] = ($_SESSION['s_message_danger'] ?? '') . _('That server no longer exists.') . '<BR>';
+        header("Location: servers.php");
+        exit;
 
     }
-
-    $stmt = $pdo->prepare("
-        DELETE FROM dw_accounts
-        WHERE server_id = :dwsid");
-    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
-    $stmt->execute();
-
-    $stmt = $pdo->prepare("
-        DELETE FROM dw_dns_records
-        WHERE server_id = :dwsid");
-    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
-    $stmt->execute();
-
-    $stmt = $pdo->prepare("
-        DELETE FROM dw_dns_zones
-        WHERE server_id = :dwsid");
-    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
-    $stmt->execute();
-
-    $stmt = $pdo->prepare("
-        DELETE FROM dw_servers
-        WHERE id = :dwsid");
-    $stmt->bindValue('dwsid', $dwsid, PDO::PARAM_INT);
-    $stmt->execute();
-
-    $dwstats = new DomainMOD\DwStats();
-    $dwstats->updateDwTotalsTable();
-
-    $_SESSION['s_message_success'] .= sprintf(_('Server %s (%s) deleted'), $new_name, $new_host) . '<BR>';
-
-    header("Location: servers.php");
-    exit;
 
 }
 
@@ -310,7 +372,7 @@ echo $form->showInputHidden('new_dwsid', $dwsid);
 echo $form->showSubmitButton(_('Save'), '', '');
 echo $form->showFormBottom('');
 
-$layout->dangerZone(_('Server'), $new_name, 'edit-server.php?dwsid=' . $dwsid . '&del=1', _('Delete this server'), sprintf(_('This removes %s and its accounts, DNS zones, and records from the Data Warehouse. It can\'t be undone.'), '<strong>' . htmlentities(html_entity_decode($new_name, ENT_QUOTES, 'UTF-8'), ENT_QUOTES, 'UTF-8') . '</strong>'), 2);
+$layout->dangerZone(_('Server'), $new_name, 'edit-server.php?dwsid=' . $dwsid, _('Delete this server'), sprintf(_('This removes %s and its accounts, DNS zones, and records from the Data Warehouse. It can\'t be undone.'), '<strong>' . htmlentities(html_entity_decode($new_name, ENT_QUOTES, 'UTF-8'), ENT_QUOTES, 'UTF-8') . '</strong>'), 2);
 ?>
 <?php require_once DIR_INC . '/layout/footer.inc.php'; ?>
 </body>

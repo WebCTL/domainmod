@@ -50,9 +50,10 @@ class HostingReport
      * type, and its cost in the user's currency. Fees and conversion rates are left joins, so a service with no fee, or
      * whose fee's currency has no rate for the user, is still listed with has_fee and has_rate saying why. $end_date
      * (YYYY-MM-DD, included) leaves out services whose stored date is after it, since they have no renewal before then.
-     * Sorted by renewal date, then name. Returns nothing before the database update.
+     * Sorted by renewal date, then name. Returns nothing before the database update. $segment_id (0 for none) keeps
+     * only the services linked to at least one of the segment's domains (domain_hosting_services), for the calendar feed.
      */
-    public function services($end_date = '')
+    public function services($end_date = '', $segment_id = 0)
     {
         if (!Hosting::isAvailable($this->pdo)) return array();
 
@@ -70,10 +71,13 @@ class HostingReport
             LEFT JOIN currencies AS fc ON fc.id = f.currency_id
             LEFT JOIN currency_conversions AS cc ON cc.currency_id = fc.id AND cc.user_id = :user_id
             WHERE hs.active NOT IN ('" . Hosting::CANCELLED . "')" . ($end_date !== '' ? "
-              AND hs.expiry_date <= :end_date" : "") . "
+              AND hs.expiry_date <= :end_date" : "") . ((int) $segment_id > 0 ? "
+              AND hs.id IN (SELECT dhs.service_id FROM domain_hosting_services AS dhs JOIN domains AS d ON d.id = dhs.domain_id
+                            WHERE d.domain IN (SELECT domain FROM segment_data WHERE segment_id = :segment_id))" : "") . "
             ORDER BY hs.expiry_date, hs.name");
         $stmt->bindValue('user_id', $this->user_id, \PDO::PARAM_INT);
         if ($end_date !== '') $stmt->bindValue('end_date', (string) $end_date, \PDO::PARAM_STR);
+        if ((int) $segment_id > 0) $stmt->bindValue('segment_id', (int) $segment_id, \PDO::PARAM_INT);
         $stmt->execute();
 
         return $stmt->fetchAll();
@@ -201,7 +205,7 @@ class HostingReport
      * 11th month after it, each holding that month's projected renewals from $today on. A service waiting for its
      * renewal to be confirmed isn't overdue, and its stored date is in no bar (it may already be paid), while its later
      * renewals are in their months as usual. Each bar has its label, the number of renewals, the cost of those with a fee and
-     * a rate, and how many are left out of the cost for having neither.
+     * a rate, and how many are left out of the cost for missing either ('missing'), of which 'no_fee' have no fee.
      */
     public static function renewalMonths($services, $today)
     {
@@ -209,21 +213,23 @@ class HostingReport
         $this_month = (int) substr($today, 0, 4) * 12 + (int) substr($today, 5, 2) - 1;
         $last_day = Hosting::addDays($reporting->renewalChartEnd($today), -1);
 
-        $overdue = array('label' => _('Overdue'), 'count' => 0, 'cost' => 0.0, 'missing' => 0, 'overdue' => true);
+        $overdue = array('label' => _('Overdue'), 'count' => 0, 'cost' => 0.0, 'missing' => 0, 'no_fee' => 0,
+            'overdue' => true);
         $months = array();
         for ($i = 0; $i < 12; $i++) {
             $month_number = ($this_month + $i) % 12 + 1;
             $year = intdiv($this_month + $i, 12);
             $months[$i] = array('label' => $reporting->monthName($month_number) . ' ' . $year, 'count' => 0,
-                'cost' => 0.0, 'missing' => 0, 'overdue' => false);
+                'cost' => 0.0, 'missing' => 0, 'no_fee' => 0, 'overdue' => false);
         }
 
         $add = function (&$bucket, $service) {
             $bucket['count']++;
             if ($service->has_fee && $service->has_rate) {
-                $bucket['cost'] += (float) $service->converted_cost;
+                $bucket['cost'] += round((float) $service->converted_cost, 2);
             } else {
                 $bucket['missing']++;
+                if (!$service->has_fee) $bucket['no_fee']++;
             }
         };
 
@@ -247,15 +253,24 @@ class HostingReport
      * hosting date) once, with its renewal state (Hosting::renewalState(), Overdue or Confirm renewal), then every
      * projected renewal from $today through $end, each a copy of its service row with renewal_date, projected, state,
      * overdue, and confirm set. The passed stored dates come first, by date (as $services is sorted), then the rest by
-     * date, which is the order the page's default sort by Renewal Date gives too.
+     * date, which is the order the page's default sort by Renewal Date gives too. eachRenewal() gives the same rows one
+     * at a time.
      */
     public static function renewalList($services, $today, $end)
     {
-        $passed = array();
-        $valid = array();
-        foreach ($services as $service) {
-            // A billing term DomainMOD doesn't know gives no projected renewals, but a passed stored date is still listed
-            if (Hosting::validTerm($service->billing_term)) $valid[] = $service;
+        return iterator_to_array(self::eachRenewal($services, $today, $end), false);
+    }
+
+    /*
+     * renewalList()'s rows one at a time, in the same order, so a page with many monthly services never holds a copy of
+     * a service for each of its renewals at once (with 50,000 monthly services, Hosting Renewals ran out of memory at
+     * 128 MB). Each projected renewal is kept only as its service's key in $services (an array), grouped by date, until
+     * its row is given. It can be read only once: call it again for another pass.
+     */
+    public static function eachRenewal($services, $today, $end)
+    {
+        $by_date = array();
+        foreach ($services as $index => $service) {
             if ($service->expiry_date < $today) {
                 $row = clone $service;
                 $row->renewal_date = $service->expiry_date;
@@ -263,37 +278,58 @@ class HostingReport
                 $row->state = self::state($service, $today);
                 $row->overdue = $row->state === Hosting::STATE_OVERDUE;
                 $row->confirm = $row->state === Hosting::STATE_CONFIRM;
-                $passed[] = $row;
+                yield $row;
+            }
+            // A billing term DomainMOD doesn't know gives no projected renewals, but a passed stored date is still listed
+            if (!Hosting::validTerm($service->billing_term)) continue;
+            foreach (Hosting::renewalsInRange($service->expiry_date, $service->billing_term, $service->renewal_day,
+                $today, $end) as $date) {
+                $by_date[$date][] = $index;
             }
         }
 
-        $upcoming = self::payments($valid, $today, $end);
-        foreach ($upcoming as $row) {
-            $row->state = '';
-            $row->overdue = false;
-            $row->confirm = false;
+        // By date, then name and ID, as payments() sorts them
+        ksort($by_date, SORT_STRING);
+        foreach ($by_date as $date => $indexes) {
+            usort($indexes, function ($a, $b) use ($services) {
+                return array(strtolower((string) $services[$a]->name), (int) $services[$a]->id) <=>
+                    array(strtolower((string) $services[$b]->name), (int) $services[$b]->id);
+            });
+            foreach ($indexes as $index) {
+                $row = clone $services[$index];
+                $row->renewal_date = $date;
+                $row->projected = $date !== $services[$index]->expiry_date;
+                $row->state = '';
+                $row->overdue = false;
+                $row->confirm = false;
+                yield $row;
+            }
+            unset($by_date[$date]);
         }
-
-        return array_merge($passed, $upcoming);
     }
 
     /*
-     * Hosting Renewals' tiles from renewalList() rows: for each of $windows (numbers of days), the renewals from $today
-     * (the hosting date) through that many days ahead ('count'), the cost of those with a fee and a rate ('cost'), and
-     * how many have neither ('missing'). A stored date that has passed (Overdue or Confirm renewal) is never in them, so
-     * a service due yesterday adds only its next renewal.
+     * Hosting Renewals' tiles from renewalList() or eachRenewal() rows: for each of $windows (numbers of days), the
+     * renewals from $today (the hosting date) through that many days ahead ('count'), the cost of those with a fee and a
+     * rate ('cost'), and how many have neither ('missing'). A stored date that has passed (Overdue or Confirm renewal) is
+     * never in them, so a service due yesterday adds only its next renewal.
      */
     public static function windowTotals($rows, $today, array $windows)
     {
         $totals = array();
+        $ends = array();
         foreach ($windows as $days) {
-            $end = Hosting::addDays($today, (int) $days);
+            $ends[$days] = Hosting::addDays($today, (int) $days);
             $totals[$days] = array('count' => 0, 'cost' => 0.0, 'missing' => 0);
-            foreach ($rows as $row) {
+        }
+        // One pass, so $rows can be eachRenewal()'s rows, which are read once. Each window still adds its rows in list
+        // order.
+        foreach ($rows as $row) {
+            foreach ($ends as $days => $end) {
                 if ($row->renewal_date < $today || $row->renewal_date > $end) continue;
                 $totals[$days]['count']++;
                 if ($row->has_fee && $row->has_rate) {
-                    $totals[$days]['cost'] += (float) $row->converted_cost;
+                    $totals[$days]['cost'] += round((float) $row->converted_cost, 2);
                 } else {
                     $totals[$days]['missing']++;
                 }
@@ -384,7 +420,7 @@ class HostingReport
                     <td><?php echo number_format($month['count']); ?></td>
                     <td><?php echo $currency->format($month['cost'], $_SESSION['s_default_currency_symbol'], $_SESSION['s_default_currency_symbol_order'], $_SESSION['s_default_currency_symbol_space']); ?><?php
                     if ($month['missing'] > 0) { ?>
-                        <br><span class="small text-body-secondary"><?php echo sprintf(ngettext('%s renewal has no fee or rate', '%s renewals have no fee or rate', $month['missing']), number_format($month['missing'])); ?></span><?php
+                        <br><span class="small text-body-secondary"><?php echo (new FeeNotes(!empty($_SESSION['s_read_only'])))->missingLink('hosting', sprintf(ngettext('%s renewal has no fee or rate', '%s renewals have no fee or rate', $month['missing']), number_format($month['missing'])), $month['no_fee']); ?></span><?php
                     } ?></td>
                 </tr><?php
 

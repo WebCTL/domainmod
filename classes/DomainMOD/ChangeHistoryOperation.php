@@ -396,8 +396,10 @@ class ChangeHistoryOperation
     /*
      * Records one explicit change, for fields that aren't columns (such as Refresh's DNS servers, or SSL Refresh's issuer)
      * or that follow their own rules. $via is where a looked-up value came from (registrar, rdap, whois, dns, or tls).
+     * $kind is how the value compares and shows: 'text', or 'raw' for a plain ASCII address (see ChangeHistory::RAW_FIELDS).
      */
-    public function record($type, $id, $field, $old, $new, $via = '', $old_display = '', $new_display = '', $detail = '')
+    public function record($type, $id, $field, $old, $new, $via = '', $old_display = '', $new_display = '', $detail = '',
+                           $kind = 'text')
     {
         if (!$this->enabled) return;
         $old = (string) ($old ?? '');
@@ -405,7 +407,8 @@ class ChangeHistoryOperation
         if ($old === $new && (string) $old_display === (string) $new_display) return;
 
         $this->writeChanges(array(array('type' => $type, 'id' => (int) $id, 'name' => $this->itemName($type, (int) $id),
-            'field' => (string) $field, 'kind' => 'text', 'old' => array('v' => $old, 'd' => (string) $old_display),
+            'field' => (string) $field, 'kind' => $kind === 'raw' ? 'raw' : 'text',
+            'old' => array('v' => $old, 'd' => (string) $old_display),
             'new' => array('v' => $new, 'd' => (string) $new_display), 'detail' => (string) $detail, 'via' => (string) $via)));
     }
 
@@ -487,6 +490,36 @@ class ChangeHistoryOperation
             $changes[] = array('type' => $type, 'id' => $id, 'name' => $this->itemName($type, $id),
                 'field' => 'services', 'kind' => 'text', 'old' => array('v' => $old_value, 'd' => $old_display),
                 'new' => array('v' => $new_value, 'd' => $new_display), 'detail' => (string) $detail, 'via' => '');
+        }
+        $this->writeChanges($changes);
+    }
+
+    /*
+     * Records a change to domains' marketplace listings (from 5.01.0, see DomainInvesting) as the 'listings' field, in the
+     * caller's transaction: $sets maps domain id => array(old listings, new listings), each listings array mapping
+     * marketplace id => Listing URL, and $names maps marketplace id => name. The value is the listings as sorted
+     * "Marketplace: URL" lines (see DomainInvesting::listingsHistoryValue()), so only a real change is recorded, and a
+     * domain created in the same action records none (its snapshot covers it).
+     */
+    public function recordListingsMany(array $sets, array $names, $detail = '')
+    {
+        if (!$this->enabled) return;
+        $changed = array();
+        foreach ($sets as $id => $set) {
+            if (isset($this->created['domain'][(int) $id])) continue;
+            $old_value = DomainInvesting::listingsHistoryValue($set[0], $names);
+            $new_value = DomainInvesting::listingsHistoryValue($set[1], $names);
+            if ($old_value === $new_value) continue;
+            $changed[(int) $id] = array($old_value, $new_value);
+        }
+        if (!$changed) return;
+
+        $this->prefetchNames('domain', array_keys($changed));
+        $changes = array();
+        foreach ($changed as $id => $values) {
+            $changes[] = array('type' => 'domain', 'id' => $id, 'name' => $this->itemName('domain', $id),
+                'field' => 'listings', 'kind' => 'text', 'old' => array('v' => $values[0], 'd' => ''),
+                'new' => array('v' => $values[1], 'd' => ''), 'detail' => (string) $detail, 'via' => '');
         }
         $this->writeChanges($changes);
     }
@@ -1000,6 +1033,7 @@ class ChangeHistoryOperation
             'ssl_provider_id' => $ssl_providers, 'hosting_id' => $hosting, 'api_ip_id' => $ip,
             'api_registrar_id' => "SELECT id, `name` FROM api_registrars WHERE id IN (%s)",
             'currency_id' => "SELECT id, currency FROM currencies WHERE id IN (%s)",
+            'sale_currency_id' => "SELECT id, currency FROM currencies WHERE id IN (%s)",
             'email_signature' => "SELECT id, CONCAT(TRIM(CONCAT(first_name, ' ', last_name)), ' (', username, ')') FROM users WHERE id IN (%s)",
             'default_category_domains' => $categories, 'default_category_ssl' => $categories,
             'default_category_hosting' => $categories, 'default_dns' => $dns, 'default_host' => $hosting,
@@ -1134,6 +1168,44 @@ class ChangeHistoryOperation
             }
         }
 
+        // A domain's marketplace listings (from the 5.01.0 update, see DomainInvesting), as the 'listings' value
+        // recordListingsMany() writes, read with the listing rows locked after the domains, so a domain created with
+        // listings shows them, and a deleted domain's snapshot keeps them (it's read before they're deleted)
+        $listings = array();
+        if ($type === 'domain' && DomainInvesting::isAvailable($this->pdo)) {
+            $locked_listings = DomainInvesting::listings($this->pdo, array_keys($images), 'share');
+            if ($locked_listings) {
+                $marketplace_names = DomainInvesting::marketplaces($this->pdo);
+                foreach ($locked_listings as $id => $set) {
+                    $listings[$id] = array('v' => DomainInvesting::listingsHistoryValue($set, $marketplace_names), 'd' => '');
+                }
+            }
+        }
+
+        // A domain's number of offers (from the 5.01.0 update's offers log, see DomainOffers), as the 'offers' value, read
+        // with the offer rows locked after the domains, so a deleted domain's snapshot (read before they're deleted)
+        // says how many went with it. Read whenever the table exists, as DomainInvesting::deleteForDomains() deletes
+        // them, so a part turned off by an unrelated column still records the count.
+        $offer_counts = array();
+        // A domain's number of Profit and Loss entries (from the 5.01.0 update's ledger, see DomainLedger), as the
+        // 'ledger' value, read the same way
+        $ledger_counts = array();
+        foreach (array('domain_offers' => 'offer_counts', 'domain_transactions' => 'ledger_counts') as $count_table => $count_var) {
+            if ($type !== 'domain' || !$images || !DomainInvesting::tableExists($this->pdo, $count_table, 'domain_id')) continue;
+            foreach (array_chunk(array_map('intval', array_keys($images)), 1000) as $chunk) {
+                $stmt = $this->pdo->prepare("
+                    SELECT domain_id, COUNT(*)
+                    FROM " . $count_table . "
+                    WHERE domain_id IN (" . implode(', ', array_fill(0, count($chunk), '?')) . ")
+                    GROUP BY domain_id
+                    LOCK IN SHARE MODE");
+                $stmt->execute($chunk);
+                foreach ($stmt->fetchAll(\PDO::FETCH_KEY_PAIR) as $id => $count) {
+                    ${$count_var}[(int) $id] = array('v' => (string) (int) $count, 'd' => '');
+                }
+            }
+        }
+
         // A segment's domain list, as its count and its first SEGMENT_SAMPLE domains in alphabetical order (from 5.0.0)
         $segment_lists = array();
         if ($type === 'segment') {
@@ -1165,6 +1237,9 @@ class ChangeHistoryOperation
             foreach ($image['facts'] as $fact => $fact_value) $values['fact:' . $fact] = array('v' => $fact_value, 'd' => '');
             if ($type === 'ssl') $values['issuer'] = array('v' => $issuers[$id] ?? '', 'd' => '');
             if (isset($services[$id])) $values['services'] = $services[$id];
+            if (isset($listings[$id])) $values['listings'] = $listings[$id];
+            if (isset($offer_counts[$id])) $values['offers'] = $offer_counts[$id];
+            if (isset($ledger_counts[$id])) $values['ledger'] = $ledger_counts[$id];
             if (isset($segment_lists[$id])) $values['domains'] = $segment_lists[$id];
             $snapshots[$id] = array('name' => $image['name'], 'json' => ChangeHistory::snapshotJson($values));
         }
@@ -1356,21 +1431,31 @@ class ChangeHistoryOperation
 
     protected function insertBatch(array $batch)
     {
+        /*
+         * From 5.01.0 (once Notify::isAvailable()), every row gets notified_time set to its changed_time unless it's an
+         * alertable update row (NotifyFields::alertable()), which is left unset for the notifications' fan-out, so a
+         * bulk delete or a fee change adds nothing to its work
+         */
+        $notify = Notify::isAvailable($this->pdo);
         $placeholders = array();
         $params = array();
         foreach ($batch as $row) {
-            $placeholders[] = '(?, ' . implode(', ', array_fill(0, count($row), '?')) . ', ?, ?, ?)';
+            $placeholders[] = '(?, ' . implode(', ', array_fill(0, count($row), '?')) . ', ?, ?, ?' . ($notify ? ', ?' : '') . ')';
             $params[] = $this->operation_id;
             foreach ($row as $value) $params[] = $value;
             $params[] = $this->source;
             $params[] = $this->user_id;
             $params[] = $this->time;
+            if ($notify) {
+                list($item_type, , , $change_type, $field, $old, $new) = array_values($row);
+                $params[] = NotifyFields::alertable($item_type, $field, $old, $new, $change_type) ? Notify::UNSET_TIME : $this->time;
+            }
         }
 
         $stmt = $this->pdo->prepare("
             INSERT INTO change_history
             (operation_id, item_type, item_id, item_name, change_type, field, old_value, new_value, old_display,
-             new_display, old_hash, old_length, snapshot, via, detail, source, user_id, changed_time)
+             new_display, old_hash, old_length, snapshot, via, detail, source, user_id, changed_time" . ($notify ? ", notified_time" : "") . ")
             VALUES " . implode(', ', $placeholders));
         foreach ($params as $n => $value) {
             $stmt->bindValue($n + 1, $value, is_int($value) ? \PDO::PARAM_INT : \PDO::PARAM_STR);

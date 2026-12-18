@@ -83,11 +83,27 @@ $daterange = isset($_REQUEST['daterange']) ? $sanitize->text($_REQUEST['daterang
 $lock = DomainMOD\DomainList::normalizeLock($_REQUEST['lock'] ?? '');
 // The Live DNS filter (DomainMOD\LiveDns), only once the 4.27.0 database update has added its table
 $livedns = DomainMOD\DomainList::normalizeLiveDns($_REQUEST['livedns'] ?? '');
+// The Health and Redirect filters (DomainMOD\DomainHealth), only once the 5.01.0 database update has added health's
+// columns and a check counts, and the health signature the page draws its list and Export link with
+$health = DomainMOD\DomainHealth::normalizeFilter($_REQUEST['health'] ?? '');
+$redirect = DomainMOD\DomainHealth::normalizeRedirectFilter($_REQUEST['redirect'] ?? '');
+$health_signature = DomainMOD\DomainHealth::signature();
 // The filters with fixed choices about the domain itself (DomainMOD\DomainFilters)
 $autorenew = DomainMOD\DomainFilters::normalize('autorenew', $_REQUEST['autorenew'] ?? '');
 $privacy = DomainMOD\DomainFilters::normalize('privacy', $_REQUEST['privacy'] ?? '');
 $sslcert = DomainMOD\DomainFilters::normalize('sslcert', $_REQUEST['sslcert'] ?? '');
 $refresh = DomainMOD\DomainFilters::normalize('refresh', $_REQUEST['refresh'] ?? '');
+$forsale = DomainMOD\DomainFilters::normalize('forsale', $_REQUEST['forsale'] ?? '');
+// The Listed On filter (a marketplace's id, see DomainMOD\DomainInvesting), only once the 5.01.0 database update has added
+// the listings
+$mpid = DomainMOD\DomainList::normalizeMarketplace($_REQUEST['mpid'] ?? 0);
+$investing_available = DomainMOD\DomainInvesting::isAvailable($pdo);
+// The Offers filter (DomainMOD\DomainOffers), only once the 5.01.0 database update has added the offers log
+$offers = DomainMOD\DomainFilters::normalize('offers', $_REQUEST['offers'] ?? '');
+$offers_available = DomainMOD\DomainOffers::isAvailable($pdo);
+// The Renewal Decision filter (DomainMOD\RenewalDecision), only once the database update has added Renew or Drop's columns
+$decision = DomainMOD\DomainFilters::normalize('decision', $_REQUEST['decision'] ?? '');
+$decision_available = DomainMOD\RenewalDecision::isAvailable($pdo);
 
 list($new_start_date, $new_end_date) = $date->splitAndCheckRange($daterange);
 
@@ -206,6 +222,48 @@ $back_filters = array_diff_key($_GET, array_flip(array('export_data', 'dt_search
 if (!array_key_exists('search_for', $back_filters)) $back_filters['search_for'] = htmlspecialchars_decode($filter_search_for, ENT_QUOTES);
 if (!array_key_exists('daterange', $back_filters)) $back_filters['daterange'] = $daterange;
 
+// An export with a Health or Redirect filter drawn under another health signature (a check turned off, health or
+// redirects no longer available, or the user's date or time zone moved on) isn't made, so it never downloads more
+// domains than the list showed
+if ($export_data === 1 && (is_string($_GET['health'] ?? null) && $_GET['health'] !== ''
+        || is_string($_GET['redirect'] ?? null) && $_GET['redirect'] !== '')
+    && !hash_equals($health_signature, is_string($_GET['hsig'] ?? null) ? $_GET['hsig'] : '')) {
+
+    $_SESSION['s_message_danger'] .= htmlspecialchars(DomainMOD\DomainHealth::exportRefusedMessage(), ENT_QUOTES, 'UTF-8') . '<BR>';
+    header('Location: index.php?' . http_build_query(array_diff_key($back_filters, array('hsig' => true))));
+    exit;
+
+}
+
+// The same for an export with a For Sale or Listed On filter once a restore of an older backup has removed the for-sale
+// columns (see DomainMOD\DomainInvesting), which would otherwise drop the filter and download every domain
+if ($export_data === 1 && !$investing_available && (is_string($_GET['forsale'] ?? null) && $_GET['forsale'] !== ''
+        || (int) (is_scalar($_GET['mpid'] ?? null) ? $_GET['mpid'] : 0) !== 0)) {
+
+    $_SESSION['s_message_danger'] .= htmlspecialchars(DomainMOD\DomainInvesting::exportRefusedMessage(), ENT_QUOTES, 'UTF-8') . '<BR>';
+    header('Location: index.php?' . http_build_query(array_diff_key($back_filters, array('forsale' => true, 'mpid' => true))));
+    exit;
+
+}
+
+// The same for an export with an Offers filter once the offers log (DomainMOD\DomainOffers) is gone
+if ($export_data === 1 && !$offers_available && is_string($_GET['offers'] ?? null) && $_GET['offers'] !== '') {
+
+    $_SESSION['s_message_danger'] .= htmlspecialchars(DomainMOD\DomainOffers::exportRefusedMessage(), ENT_QUOTES, 'UTF-8') . '<BR>';
+    header('Location: index.php?' . http_build_query(array_diff_key($back_filters, array('offers' => true))));
+    exit;
+
+}
+
+// The same for an export with a Renewal Decision filter once Renew or Drop's columns are gone
+if ($export_data === 1 && !$decision_available && is_string($_GET['decision'] ?? null) && $_GET['decision'] !== '') {
+
+    $_SESSION['s_message_danger'] .= htmlspecialchars(_("The Renewal Decision filter isn't available until the database is upgraded, so the export wasn't made. Check the list and export it again."), ENT_QUOTES, 'UTF-8') . '<BR>';
+    header('Location: index.php?' . http_build_query(array_diff_key($back_filters, array('decision' => true))));
+    exit;
+
+}
+
 // A segment that no longer exists (a link or tab from before it was deleted) is dropped, as if none were chosen. Its
 // stored domain list is read once, here, and handed to the filters, so it can't change between this check and them.
 $segment_list = null;
@@ -280,9 +338,14 @@ $domain_list = new DomainMOD\DomainList($pdo, $_SESSION['s_user_id'], $dfd_field
 $export_status = $domain_list->hasStatusColumns();
 // and the Live DNS column (DomainMOD\LiveDns), which comes with it too
 $export_live_dns = $domain_list->hasLiveDns();
+// and the Health and redirect columns (DomainMOD\DomainHealth), which come with the 5.01.0 one. The rows hold the health
+// values only for the Export, or while the Health column is shown.
+$export_health = DomainMOD\DomainHealth::isAvailable($pdo);
+$domain_list->withHealth($export_data === 1 || ($_SESSION['s_display_domain_health'] ?? '') == '1');
 $list_state = array('pcid' => $pcid, 'oid' => $oid, 'dnsid' => $dnsid, 'ipid' => $ipid, 'hsid' => $hsid, 'rid' => $rid,
     'raid' => $raid, 'segid' => $segid, 'tld' => $tld, 'is_active' => $is_active, 'lock' => $lock, 'livedns' => $livedns,
-    'autorenew' => $autorenew, 'privacy' => $privacy, 'sslcert' => $sslcert, 'refresh' => $refresh);
+    'health' => $health, 'redirect' => $redirect, 'autorenew' => $autorenew, 'privacy' => $privacy, 'sslcert' => $sslcert, 'refresh' => $refresh,
+    'forsale' => $forsale, 'mpid' => $mpid, 'offers' => $offers, 'decision' => $decision);
 $filter_parts = $domain_list->filterParts($list_state, $filter_search_for, $filter_start_date, $filter_end_date,
     $segment_list);
 
@@ -378,6 +441,8 @@ $_SESSION['s_raw_list_from_sql'] = $raw_list_from_sql;
 // The custom field filters' bound values, and their keys, for raw.php's checks (see raw.php)
 $_SESSION['s_raw_list_params'] = $cf_filter['params'];
 $_SESSION['s_raw_list_filter_keys'] = array_keys($cf_keys);
+// The health signature the saved query's health SQL was written for (see raw.php)
+$_SESSION['s_raw_list_health'] = $health_signature;
 
 $list_has_range = $filter_parts['range_string'] != '';
 $list_has_search = $filter_parts['search_string'] != '';
@@ -590,6 +655,26 @@ if ($export_data == 1) {
 
         }
 
+        if ($health !== '') {
+
+            $row_contents = array(
+                _('Health') . ':',
+                DomainMOD\DomainHealth::filterChoices()[$health]
+            );
+            $search_filter_rows[] = $row_contents;
+
+        }
+
+        if ($redirect !== '') {
+
+            $row_contents = array(
+                _('Redirect') . ':',
+                DomainMOD\DomainHealth::redirectChoices()[$redirect]
+            );
+            $search_filter_rows[] = $row_contents;
+
+        }
+
         foreach (array('sslcert', 'refresh') as $filter_key) {
 
             if ($list_state[$filter_key] !== '') {
@@ -600,6 +685,52 @@ if ($export_data == 1) {
                 );
 
             }
+
+        }
+
+        // The For Sale and Listed On filters (DomainMOD\DomainInvesting), in the panel's order
+        if ($forsale !== '') {
+
+            $search_filter_rows[] = array(
+                DomainMOD\DomainFilters::name('forsale') . ':',
+                DomainMOD\DomainFilters::filterChoices('forsale')[$forsale]
+            );
+
+        }
+
+        if ($mpid > 0) {
+
+            $stmt = $pdo->prepare("
+                SELECT `name`
+                FROM marketplaces
+                WHERE id = :mpid");
+            $stmt->bindValue('mpid', $mpid, PDO::PARAM_INT);
+            $stmt->execute();
+            $temp_marketplace = $stmt->fetchColumn();
+            $stmt->closeCursor();
+
+            $search_filter_rows[] = array(
+                _('Listed On') . ':',
+                $temp_marketplace === false ? '' : $temp_marketplace
+            );
+
+        }
+
+        if ($offers !== '') {
+
+            $search_filter_rows[] = array(
+                DomainMOD\DomainFilters::name('offers') . ':',
+                DomainMOD\DomainFilters::filterChoices('offers')[$offers]
+            );
+
+        }
+
+        if ($decision !== '') {
+
+            $search_filter_rows[] = array(
+                DomainMOD\DomainFilters::name('decision') . ':',
+                DomainMOD\DomainFilters::filterChoices('decision')[$decision]
+            );
 
         }
 
@@ -930,7 +1061,34 @@ if ($export_data == 1) {
         // The Live DNS column (DomainMOD\LiveDns) comes with the 4.27.0 database update, and the Hosting Services column
         // with the 5.0.0 one
         if ($export_live_dns) $row_contents[$count++] = _('Live DNS');
+        if ($export_health) {
+            $row_contents[$count++] = _('Health');
+            $row_contents[$count++] = _('Redirects To');
+            $row_contents[$count++] = _('Redirect Type');
+            $row_contents[$count++] = _('Redirect Result');
+            $row_contents[$count++] = _('Redirect Checked');
+        }
         if ($links_available) $row_contents[$count++] = _('Hosting Services');
+        // The for-sale columns (DomainMOD\DomainInvesting) come with the 5.01.0 database update. The prices are in their
+        // own currency, as saved.
+        if ($investing_available) {
+            $row_contents[$count++] = _('For Sale');
+            $row_contents[$count++] = _('Asking Price');
+            $row_contents[$count++] = _('Minimum Offer');
+            $row_contents[$count++] = _('Sale Currency');
+            $row_contents[$count++] = _('Listed On');
+        }
+        // The offers log's summary (DomainMOD\DomainOffers), whatever the list shows: the number of offers and inquiries,
+        // the highest offer in its own currency (with its code in the next column, so no rate is baked into the file),
+        // and the latest one's date
+        if ($offers_available) {
+            $row_contents[$count++] = _('Offers');
+            $row_contents[$count++] = _('Highest Offer');
+            $row_contents[$count++] = _('Highest Offer Currency');
+            $row_contents[$count++] = _('Latest Offer');
+        }
+        // Renew or Drop's current decision (DomainMOD\RenewalDecision), whatever the list shows, closed domains included
+        if ($decision_available) $row_contents[$count++] = _('Renewal Decision');
         $row_contents[$count++] = _('Category');
         $row_contents[$count++] = _('Category Stakeholder');
         $row_contents[$count++] = _('Owner');
@@ -1025,8 +1183,40 @@ if ($export_data == 1) {
                 $row_contents[$count++] = $row->ip;
                 $row_contents[$count++] = $row->rdns;
                 if ($export_live_dns) $row_contents[$count++] = DomainMOD\LiveDns::exportText($row);
+                if ($export_health) {
+                    // The addresses are stored as plain ASCII, not HTML-escaped text, so they're never decoded
+                    // (Export::decoded() keeps the export from decoding an &amp; in one)
+                    $redirect_to = (string) ($row->health_redirect_url ?? '');
+                    $row_contents[$count++] = DomainMOD\DomainHealth::exportText($row);
+                    $row_contents[$count++] = DomainMOD\Export::decoded(DomainMOD\RedirectCheck::displayUrl($redirect_to));
+                    $row_contents[$count++] = $redirect_to === '' ? ''
+                        : (DomainMOD\RedirectCheck::typeChoices()[(int) ($row->health_redirect_type ?? 0)] ?? '');
+                    $row_contents[$count++] = $redirect_to === '' || ($row->health_redirect_result ?? '') === ''
+                        ? '' : DomainMOD\RedirectCheck::resultName($row->health_redirect_result);
+                    $row_contents[$count++] = $redirect_to === '' || DomainMOD\Time::isUnset($row->health_redirect_checked ?? '')
+                        ? '' : (new DomainMOD\Time())->toUserTimezone($row->health_redirect_checked, 'Y-m-d H:i');
+                }
                 if ($links_available) {
                     $row_contents[$count++] = implode(', ', array_column((array) ($row->service_names ?? array()), 'name'));
+                }
+                if ($investing_available) {
+                    $row_contents[$count++] = (int) ($row->for_sale ?? 0) === 1 ? _('Yes') : _('No');
+                    $row_contents[$count++] = DomainMOD\DomainInvesting::isZero($row->asking_price ?? '0') ? '' : (string) $row->asking_price;
+                    $row_contents[$count++] = DomainMOD\DomainInvesting::isZero($row->min_offer ?? '0') ? '' : (string) $row->min_offer;
+                    $row_contents[$count++] = (string) ($row->sale_currency ?? '');
+                    // The listings, as "Marketplace: URL", separated by " | " (a marketplace's name can't hold a |). The
+                    // URLs are stored as plain text, so the names are decoded here and the cell isn't decoded again.
+                    $row_contents[$count++] = DomainMOD\Export::decoded(DomainMOD\DomainInvesting::exportListings((array) ($row->listing_names ?? array())));
+                }
+                if ($offers_available) {
+                    $offer_summary = $row->offer_summary ?? null;
+                    $row_contents[$count++] = $offer_summary === null ? 0 : (int) $offer_summary['count'];
+                    $row_contents[$count++] = $offer_summary === null ? '' : (string) $offer_summary['highest_amount'];
+                    $row_contents[$count++] = $offer_summary === null ? '' : (string) $offer_summary['highest_currency'];
+                    $row_contents[$count++] = $offer_summary === null ? '' : (string) $offer_summary['latest'];
+                }
+                if ($decision_available) {
+                    $row_contents[$count++] = DomainMOD\RenewalDecision::label((string) ($row->renewal_state ?? ''));
                 }
                 $row_contents[$count++] = $row->category_name;
                 $row_contents[$count++] = $row->stakeholder;
@@ -1157,6 +1347,8 @@ if ($_SESSION['s_has_domain'] != '1' && $_SESSION['s_has_registrar'] == '1' && $
  * deleted) moves to the last one. A page always starts on a multiple of its size, as DataTables' own paging does.
  */
 $list_columns = new DomainMOD\DomainListColumns(DomainMOD\DomainListColumns::sessionCopy($_SESSION), $dfd_fields);
+// The offer columns' values, only while one of them is shown (see DomainMOD\DomainList::withOffers())
+$domain_list->withOffers($list_columns->hasOfferColumns());
 $list_page_sizes = DomainMOD\DomainList::pageSizes($_SESSION['s_number_of_domains']);
 $list_length = DomainMOD\DomainList::checkedLength($_GET['length'] ?? '', $list_page_sizes);
 $list_start = DomainMOD\DomainList::checkedStart($_GET['start'] ?? 0);
@@ -1220,8 +1412,14 @@ if ($autorenew !== '') $filter_toolbar->addFilter('autorenew', $autorenew, '', D
 if ($privacy !== '') $filter_toolbar->addFilter('privacy', $privacy, '', DomainMOD\DomainFilters::filterChoices('privacy')[$privacy], DomainMOD\DomainFilters::name('privacy'));
 if ($lock !== '') $filter_toolbar->addFilter('lock', $lock, '', DomainMOD\DomainStatus::filterChoices()[$lock], _('Registry Status'));
 if ($livedns !== '') $filter_toolbar->addFilter('livedns', $livedns, '', DomainMOD\LiveDns::filterChoices()[$livedns], _('Live DNS'));
+if ($health !== '') $filter_toolbar->addFilter('health', $health, '', DomainMOD\DomainHealth::filterChoices()[$health], _('Health'));
+if ($redirect !== '') $filter_toolbar->addFilter('redirect', $redirect, '', DomainMOD\DomainHealth::redirectChoices()[$redirect], _('Redirect'));
 if ($sslcert !== '') $filter_toolbar->addFilter('sslcert', $sslcert, '', DomainMOD\DomainFilters::filterChoices('sslcert')[$sslcert], DomainMOD\DomainFilters::name('sslcert'));
 if ($refresh !== '') $filter_toolbar->addFilter('refresh', $refresh, '', DomainMOD\DomainFilters::filterChoices('refresh')[$refresh], DomainMOD\DomainFilters::name('refresh'));
+if ($forsale !== '') $filter_toolbar->addFilter('forsale', $forsale, '', DomainMOD\DomainFilters::filterChoices('forsale')[$forsale], DomainMOD\DomainFilters::name('forsale'));
+if ($mpid !== 0) $filter_toolbar->addFilter('mpid', $mpid, 0, $filter_name("SELECT `name` FROM marketplaces WHERE id = :id", $mpid), _('Listed On'));
+if ($offers !== '') $filter_toolbar->addFilter('offers', $offers, '', DomainMOD\DomainFilters::filterChoices('offers')[$offers], DomainMOD\DomainFilters::name('offers'));
+if ($decision !== '') $filter_toolbar->addFilter('decision', $decision, '', DomainMOD\DomainFilters::filterChoices('decision')[$decision], DomainMOD\DomainFilters::name('decision'));
 // The custom field filters' chips, and the keys that let the next request check their fields: the field set's (cff)
 // on every address, and the filters' own (cfk) on the state and export addresses
 $cf->addChips($filter_toolbar, $cf_state);
@@ -1585,6 +1783,36 @@ if ($_SESSION['s_has_domain'] == '1' && $_SESSION['s_has_registrar'] == '1' && $
                 }
 
 
+                // HEALTH (DomainMOD\DomainHealth): fixed choices, once the 5.01.0 database update is done and a check counts
+                if (DomainMOD\DomainHealth::builtChecks($pdo)) {
+
+                    echo $form->showDropdownTop('health', _('Health'), '', '', '');
+                    echo $form->showDropdownOption('', _('Health') . ' - ' . DomainMOD\Format::toUpper(_('All')), 'null');
+                    foreach (DomainMOD\DomainHealth::filterChoices() as $health_value => $health_label) {
+
+                        echo $form->showDropdownOption($health_value, $health_label, $health);
+
+                    }
+                    echo $form->showDropdownBottom('');
+
+                }
+
+
+                // REDIRECT (DomainMOD\DomainHealth), while the Redirect check is on and its table is there
+                if (DomainMOD\DomainHealth::redirectShown($pdo)) {
+
+                    echo $form->showDropdownTop('redirect', _('Redirect'), '', '', '');
+                    echo $form->showDropdownOption('', _('Redirect') . ' - ' . DomainMOD\Format::toUpper(_('All')), 'null');
+                    foreach (DomainMOD\DomainHealth::redirectChoices() as $redirect_value => $redirect_label) {
+
+                        echo $form->showDropdownOption($redirect_value, $redirect_label, $redirect);
+
+                    }
+                    echo $form->showDropdownBottom('');
+
+                }
+
+
                 // SSL CERTIFICATE (DomainMOD\DomainFilters)
                 echo $form->showDropdownTop('sslcert', DomainMOD\DomainFilters::name('sslcert'), '', '', '');
                 echo $form->showDropdownOption('', DomainMOD\DomainFilters::name('sslcert') . ' - ' . DomainMOD\Format::toUpper(_('All')), 'null');
@@ -1604,6 +1832,73 @@ if ($_SESSION['s_has_domain'] == '1' && $_SESSION['s_has_registrar'] == '1' && $
                     foreach (DomainMOD\DomainFilters::filterChoices('refresh') as $refresh_value => $refresh_label) {
 
                         echo $form->showDropdownOption($refresh_value, $refresh_label, $refresh);
+
+                    }
+                    echo $form->showDropdownBottom('');
+
+                }
+
+
+                // FOR SALE and LISTED ON (DomainMOD\DomainFilters and DomainMOD\DomainInvesting), once the 5.01.0 database
+                // update has added the for-sale columns and listings
+                if ($investing_available) {
+
+                    echo $form->showDropdownTop('forsale', DomainMOD\DomainFilters::name('forsale'), '', '', '');
+                    echo $form->showDropdownOption('', DomainMOD\DomainFilters::name('forsale') . ' - ' . DomainMOD\Format::toUpper(_('All')), 'null');
+                    foreach (DomainMOD\DomainFilters::filterChoices('forsale') as $forsale_value => $forsale_label) {
+
+                        echo $form->showDropdownOption($forsale_value, $forsale_label, $forsale);
+
+                    }
+                    echo $form->showDropdownBottom('');
+
+                    $result_marketplace = $menu_rows("
+                    SELECT m.id, m.name
+                    FROM marketplaces AS m
+                    WHERE EXISTS (SELECT 1 FROM domain_listings AS mdl, domains AS d
+                                  WHERE mdl.marketplace_id = m.id
+                                    AND d.id = mdl.domain_id
+                                    " . $menu_filters('mpid') . ")
+                    ORDER BY m.name asc");
+
+                    echo $form->showDropdownTop('mpid', _('Listed On'), '', '', '');
+                    echo $form->showDropdownOption('', _('Listed On') . ' - ' . DomainMOD\Format::toUpper(_('All')), 'null');
+                    foreach ($result_marketplace as $row_marketplace) {
+
+                        echo $form->showDropdownOption($row_marketplace->id, $row_marketplace->name, $mpid);
+
+                    }
+                    echo $filter_toolbar->keepOption('mpid', array_column($result_marketplace, 'id'));
+                    echo $form->showDropdownBottom('');
+
+                }
+
+
+                // OFFERS (DomainMOD\DomainFilters and DomainMOD\DomainOffers), once the 5.01.0 database update has added the
+                // offers log
+                if ($offers_available) {
+
+                    echo $form->showDropdownTop('offers', DomainMOD\DomainFilters::name('offers'), '', '', '');
+                    echo $form->showDropdownOption('', DomainMOD\DomainFilters::name('offers') . ' - ' . DomainMOD\Format::toUpper(_('All')), 'null');
+                    foreach (DomainMOD\DomainFilters::filterChoices('offers') as $offers_value => $offers_label) {
+
+                        echo $form->showDropdownOption($offers_value, $offers_label, $offers);
+
+                    }
+                    echo $form->showDropdownBottom('');
+
+                }
+
+
+                // RENEWAL DECISION (DomainMOD\DomainFilters and DomainMOD\RenewalDecision), once the database update has
+                // added Renew or Drop's columns
+                if ($decision_available) {
+
+                    echo $form->showDropdownTop('decision', DomainMOD\DomainFilters::name('decision'), '', '', '');
+                    echo $form->showDropdownOption('', DomainMOD\DomainFilters::name('decision') . ' - ' . DomainMOD\Format::toUpper(_('All')), 'null');
+                    foreach (DomainMOD\DomainFilters::filterChoices('decision') as $decision_value => $decision_label) {
+
+                        echo $form->showDropdownOption($decision_value, $decision_label, $decision);
 
                     }
                     echo $form->showDropdownBottom('');
@@ -1661,7 +1956,7 @@ if ($segid !== 0) {
     }
     // The segment's domains that the Total Yearly Cost leaves out, said under its summary, as under the list's own total
     $segment_left_out = $result ? (new DomainMOD\FeeNotes(($_SESSION['s_read_only'] ?? '') == '1'))->listLines('domains',
-        $no_fee_count, $no_rate_count, $no_currency_count) : '';
+        $no_fee_count, $no_rate_count, $no_currency_count, $filter_toolbar->activeCount() > 0) : '';
     foreach (array('inactive' => array(_('Matching But Inactive Domains'), $totalrows_inactive),
                  'filtered' => array(_('Matching But Filtered Domains'), $totalrows_filtered),
                  'missing' => array(_('Missing Domains'), $totalrows_missing)) as $results_type => $results_fact) {
@@ -1692,10 +1987,12 @@ if ($result) {
     // its custom field filters' key (dt_cfk), so raw.php never shows another tab's list or an old custom field filter.
     $raw_list_url = $web_root . '/raw.php?' . http_build_query(array(
         'dt_list' => DomainMOD\DomainList::savedListKey($raw_list_from_sql, $list_filter_params), 'dt_type' => 'domains',
-        'dt_cfk' => $cf->filterKey(array_keys($cf_keys))));
+        'dt_cfk' => $cf->filterKey(array_keys($cf_keys))), '', '&');
     $layout->addPageAction(_('Raw List'), $raw_list_url, 'bi-list-ul', array('target' => '_blank', 'id' => 'domain-list-raw'));
     // The export carries the filters the list is showing (FilterToolbar::exportUrl()), so it matches after Apply Filters too
-    $layout->addPageAction(_('Export'), $filter_toolbar->exportUrl(), 'bi-download', array('id' => 'domain-list-export')); ?>
+    // It also carries the health signature, so an export with a Health or Redirect filter is only made under the same one
+    $layout->addPageAction(_('Export'), $filter_toolbar->exportUrl() . '&' . http_build_query(array('hsig' => $health_signature), '', '&'),
+        'bi-download', array('id' => 'domain-list-export')); ?>
 
     <?php // With a segment, the Total Yearly Cost is in the segment's summary above
     if ($segid === 0) { ?>
@@ -1706,7 +2003,7 @@ if ($result) {
         // The domains with no fee or no conversion rate are listed, with "No fee" or "No rate", but can't be costed,
         // so the total leaves them out (see DomainMOD\FeeNotes)
         $list_left_out = (new DomainMOD\FeeNotes(($_SESSION['s_read_only'] ?? '') == '1'))->listLines('domains', $no_fee_count,
-            $no_rate_count, $no_currency_count);
+            $no_rate_count, $no_currency_count, $filter_toolbar->activeCount() > 0);
         if ($list_left_out !== '') echo '<BR>' . $list_left_out; ?>
         <BR>
 
@@ -1722,7 +2019,7 @@ if ($result) {
         $list_state_url = $filter_toolbar->stateUrl();
         $list_query = (string) parse_url($list_state_url, PHP_URL_QUERY);
         $list_data_url = $web_root . '/domains/list-data.php?' . ($list_query !== '' ? $list_query . '&' : '')
-            . http_build_query(array('layout' => $list_columns->layoutKey()));
+            . http_build_query(array('layout' => $list_columns->layoutKey(), 'hsig' => $health_signature), '', '&');
         $list_config = array(
             'url' => $list_data_url,
             // Each column carries its class (ListColumns::columnClass()) for the list's styles
@@ -1813,8 +2110,8 @@ if ($result) {
         // Domains exist but none are listed. Which empty state shows depends on why (see the empty states plan).
         $domain_filters_active = $segid !== 0 || $pcid !== 0 || $oid !== 0 || $dnsid !== 0 || $ipid !== 0 || $hsid !== 0
             || $rid !== 0 || $raid !== 0 || $tld != '' || $list_has_range || $list_has_search || $is_active != 'LIVE'
-            || $cf_state !== array() || $lock !== '' || $livedns !== '' || $autorenew !== '' || $privacy !== '' || $sslcert !== ''
-            || $refresh !== '';
+            || $cf_state !== array() || $lock !== '' || $livedns !== '' || $health !== '' || $redirect !== '' || $autorenew !== '' || $privacy !== '' || $sslcert !== ''
+            || $refresh !== '' || $forsale !== '' || $mpid !== 0 || $offers !== '' || $decision !== '';
 
         // The list shows every domain, with or without a fee, so a domain the filters match that doesn't show was dropped
         // by one of the list's other joins (such as missing custom field data). This count reads
@@ -1869,6 +2166,16 @@ if ($result) {
 
     }
 
+}
+
+// While any domain is for sale, a For Sale button opens the Domains for Sale page (a page and a CSV to upload anywhere),
+// whatever the filters are. Like the Changes button, it stays when the filters leave the list empty.
+if ($investing_available && DomainMOD\DomainInvesting::forSaleCount($pdo) > 0) {
+    $layout->addPageAction(_('For Sale'), $web_root . '/domains/for-sale.php', 'bi-tag');
+}
+// Renew or Drop, once the database update adds its decision columns (see DomainMOD\RenewOrDropReport)
+if (DomainMOD\RenewalDecision::isAvailable($pdo)) {
+    $layout->addPageAction(_('Renew or Drop'), $web_root . '/domains/renew-or-drop.php', 'bi-signpost-split');
 } ?>
 <?php require_once DIR_INC . '/layout/footer.inc.php';  //@formatter:on ?>
 <?php require_once DIR_INC . '/layout/date-range-picker-footer.inc.php'; ?>

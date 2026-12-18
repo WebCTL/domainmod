@@ -126,7 +126,15 @@ class DashboardLayoutTest extends TestCase
         $this->assertStringNotContainsString('privacy', $needs);
         preg_match_all("#'bi-[a-z-]+', '(/[^']+)'\\);#", $needs, $links);
         $this->assertSame(array('/reporting/domains/at-risk.php', '/reporting/ssl/at-risk.php',
-            '/reporting/hosting/at-risk.php?show=confirm#hosting-list', '/watch/?stage=pending_delete'), $links[1]);
+            '/reporting/hosting/at-risk.php?show=confirm#hosting-list', '/watch/?stage=pending_delete', '/domains/?redirect=problem'), $links[1]);
+        // The redirect item (5.01.0): counted through the Domains list's own query with the Redirect Problem filter, so
+        // its count is what its link lists, only while the Redirect check is on, with its sentence through ngettext()
+        // and its hint picked by the count
+        $this->assertStringContainsString("ngettext(\"%s redirect isn't working\", \"%s redirects aren't working\", \$redirect_count_problem)", $needs);
+        $this->assertStringContainsString('$redirect_count_problem === 1', $needs);
+        $this->assertStringContainsString("if (DomainMOD\\DomainHealth::redirectShown(\$pdo)) {", $source);
+        $this->assertStringContainsString("DomainMOD\\DomainList::normalizeState(array('redirect' => 'problem'))", $source);
+        $this->assertStringContainsString('$redirect_count_problem = $redirect_list->count(DomainMOD\\DomainList::filterSql($redirect_parts));', $source);
         // The items with no fee open their fees report's Missing Fees section, and their counts come from
         // ReportFigures, as the at-risk counts do, for the Dashboard's own day
         foreach (array("'/reporting/domains/registrar-fees.php#missing'", "'/reporting/ssl/provider-fees.php#missing'",
@@ -265,6 +273,17 @@ class DashboardLayoutTest extends TestCase
         $this->assertStringContainsString("\$renewal_series, !empty(\$renewal_months[0]['overdue']), \$after, true, true);", $chart);
         $this->assertStringNotContainsString('<h2 class="h4', $chart);
         $this->assertStringContainsString('$footer_no_gap = true;', $chart);
+    }
+
+    // The links under the chart start with the All Renewals report (Greg's choice, 2026-12-04), printed with WEB_ROOT
+    // in front, before Domain Renewals
+    public function testTheChartsLinksStartWithAllRenewals()
+    {
+        $source = $this->source();
+        $all = "<a href=\"<?php echo WEB_ROOT; ?>/reporting/upcoming-renewals.php\" class=\"link-underline-opacity-0 link-underline-opacity-75-hover\"><?php echo _('All Renewals'); ?> <i class=\"bi bi-arrow-right\" aria-hidden=\"true\"></i></a>";
+        $this->assertSame(1, substr_count($source, $all));
+        $this->assertLessThan(strpos($source, "<?php echo WEB_ROOT; ?>/reporting/domains/upcoming-renewals.php"), strpos($source, $all));
+        $this->assertGreaterThan(strpos($source, "<summary><?php echo _('Show the figures'); ?></summary>"), strpos($source, $all));
     }
 
     // The helpers and styles only the old Dashboard used are gone, while displayPanel() stays for the reports and the

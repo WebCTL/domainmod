@@ -204,6 +204,7 @@ class DenseListTableTest extends TestCase
         'admin-custom-ssl-fields' => array('admin/ssl-fields/index.php' => array('')),
         'admin-users-main' => array('admin/users/index.php' => array('')),
         'assets-categories' => array('assets/categories.php' => array('')),
+        'assets-marketplaces' => array('assets/marketplaces.php' => array('')),
         'assets-dns' => array('assets/dns.php' => array('')),
         'assets-hosting' => array('assets/hosting.php' => array('')),
         'assets-hosting-accounts' => array('assets/hosting-accounts.php' => array('')),
@@ -218,6 +219,7 @@ class DenseListTableTest extends TestCase
         'assets-ssl-provider-fees' => array('assets/ssl-provider-fees.php' => array('')),
         'assets-ssl-providers' => array('assets/ssl-providers.php' => array('')),
         'assets-ssl-types' => array('assets/ssl-types.php' => array('')),
+        'domains-for-sale' => array('domains/for-sale.php' => array('')),
         'domains-results' => array('domains/results.php' => array('')),
         'dw-list-zones' => array('admin/dw/list-zones.php' => array('')),
         'dw-main' => array('admin/dw/dw.php' => array('-servers')),
@@ -249,6 +251,7 @@ class DenseListTableTest extends TestCase
         'admin-custom-ssl-fields' => array('[[ 0, "asc" ]]'),
         'admin-users-main' => array('[[ 0, "asc" ]]'),
         'assets-categories' => array('[[ 0, "asc" ]]'),
+        'assets-marketplaces' => array('[[ 0, "asc" ]]'),
         'assets-dns' => array('[[ 0, "asc" ]]'),
         'assets-hosting' => array('[[ 0, "asc" ]]'),
         'assets-hosting-accounts' => array('[[ 0, "asc" ]]'),
@@ -263,6 +266,7 @@ class DenseListTableTest extends TestCase
         'assets-ssl-provider-fees' => array('[[ 0, "asc" ]]'),
         'assets-ssl-providers' => array('[[ 0, "asc" ]]'),
         'assets-ssl-types' => array('[[ 0, "asc" ]]'),
+        'domains-for-sale' => array('[[ 0, "asc" ]]'),
         'domains-results' => array('[[ 0, "asc" ]]'),
         'dw-list-zones' => array('[[ 0, "asc" ]]'),
         'dw-main' => array('[[ 0, "asc" ]]'),
@@ -278,7 +282,9 @@ class DenseListTableTest extends TestCase
         'reporting-hosting-costs' => array('\' . $grouped_options[\'order\'] . \''),
         'reporting-hosting-fees' => array('[ [ 0, "asc" ], [ 1, "asc" ], [ 2, "asc" ] ]', '[ [ 0, "asc" ], [ 1, "asc" ], [ 2, "asc" ] ]'),
         'reporting-hosting-upcoming-renewals' => array('[[ 1, "asc" ]]'),
-        'reporting-ssl-at-risk' => array('[[ 4, "asc" ]]'),
+        // Days Left (the next date) once the database update has added the Order Expiry column, and the Expiry Date
+        // before it, as before
+        'reporting-ssl-at-risk' => array('[[ \' . (DomainMOD\\SslOrderDate::isAvailable() ? 6 : 4) . \', "asc" ]]'),
         'reporting-ssl-costs' => array('\' . $grouped_options[\'order\'] . \''),
         'reporting-ssl-fees' => array('[ [ 0, "asc" ], [ 1, "asc" ] ]', '[ [ 0, "asc" ] ]'),
         'reporting-ssl-pricing' => array('[[ 1, "desc" ]]', '[[ 6, "desc" ]]', '[ [ 1, "asc" ] ]'),
@@ -382,7 +388,7 @@ class DenseListTableTest extends TestCase
         $this->assertSame(array('Host', 'Status', 'Domain', 'Expiry Date', 'Issuer', 'Added By', 'Added', 'Delete'), $this->headings($page, 'hosts'));
 
         // The rows' cells are in the same order: the name first, then the status
-        $this->assertMatchesRegularExpression('#<tr>\s*<td>\s*<\?php echo \$row_lists->registrar_name; \?>.*?</td>\s*<td>\s*<\?php\s*if \(\$row_lists->finished == \'1\'\)#s',
+        $this->assertMatchesRegularExpression('#<tr>\s*<td>\s*<\?php echo \$row_lists->registrar_name; \?>.*?</td>\s*<td><div class="domainmod-queue-status"><\?php\s*if \(\$row_lists->finished == \'1\'\)#s',
             $this->body($page, 'lists'));
         $this->assertMatchesRegularExpression('#<tr>\s*<td>\s*<\?php echo \$row_domains->domain; \?>\s*</td>\s*<td><div class="domainmod-queue-status">#',
             $this->body($page, 'domains'));
@@ -396,8 +402,9 @@ class DenseListTableTest extends TestCase
         $this->assertSame(4, array_search('Added', $this->headings($page, 'lists'), true));
         $this->assertSame(6, array_search('Added', $this->headings($page, 'hosts'), true));
 
-        // A long status wraps in both queues' tables, and the pinned name wraps through the shared style
-        $status = ':is(#queue-main-domains, #queue-main-hosts) .domainmod-queue-status';
+        // A long status wraps in all three tables (a pending list can show the registrar's own error message), and the
+        // pinned name wraps through the shared style
+        $status = ':is(#queue-main-lists, #queue-main-domains, #queue-main-hosts) .domainmod-queue-status';
         $queue_rules = $this->rules('/css/datatables/queue-main.css');
         $this->assertSame('normal', $this->value($queue_rules, $status, 'white-space'));
         $this->assertSame('anywhere', $this->value($queue_rules, $status, 'overflow-wrap'));
